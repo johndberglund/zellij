@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zellij Workshop — n-fold tile laboratory</title>
+<link rel="icon" type="image/svg+xml" href="./favicon.svg">
+<meta name="description" content="Design zellij tile systems from n-fold cyclotomic starbursts: build arrangements, pick regions, compose patterns.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* ============================================================
+   ZELLIJ WORKSHOP — design tokens
+   Light "drafting manual" system: warm grays, ink lines,
+   one vivid orange accent. Mono for annotations, geometric
+   sans for UI text.
+   ============================================================ */
+:root{
+  /* primitives */
+  --p-orange: #ff670d;
+  --p-orange-deep: #c2440a;
+  --p-ink: #171717;
+  --p-gray-1: #fcfcfc;
+  --p-gray-4: #ededed;
+  --p-gray-11: #6f6f6f;
+  --p-teal: #0f6f6a;
+
+  /* semantic */
+  --bg: var(--p-gray-1);
+  --panel: var(--p-gray-1);
+  --line: #e4e4e1;
+  --line-strong: #d6d6d3;
+  --text: var(--p-ink);
+  --text-2: var(--p-gray-11);
+  --accent: var(--p-orange);
+  --accent-ink: var(--p-ink);       /* text on orange (7:1 contrast) */
+  --canvas-bg: #ffffff;
+  --grid-line: #ebebe8;
+  --axis-line: #d9d9d5;
+
+  --font-ui: "Space Grotesk", -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", Menlo, Consolas, monospace;
+
+  --topbar-h: 48px;
+  --panel-w: 264px;
+}
+
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  font:400 15px/1.55 var(--font-ui);
+  letter-spacing:-0.01em;
+  color:var(--text);
+  background:var(--bg);
+  -webkit-font-smoothing:antialiased;
+  overflow:hidden;
+}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
+input{font:inherit;color:inherit}
+
+.mono{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.micro{font-family:var(--font-mono);font-size:11px;letter-spacing:.06em;color:var(--text-2)}
+
+/* ---------- top bar ---------- */
+.topbar{
+  height:var(--topbar-h);
+  display:flex;align-items:center;gap:24px;
+  padding:0 16px;
+  border-bottom:1px solid var(--line);
+  background:var(--panel);
+}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.brand-dot{width:14px;height:14px;border-radius:50%;background:var(--accent);flex:none}
+.brand h1{font-size:15px;font-weight:700;letter-spacing:.02em;text-transform:uppercase;white-space:nowrap}
+.brand-sub{font-family:var(--font-mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--text-2);white-space:nowrap}
+
+.modes{display:flex;border:1px solid var(--line-strong)}
+.mode{
+  display:flex;align-items:center;gap:8px;
+  font-family:var(--font-mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase;
+  padding:7px 14px;color:var(--text-2);
+  border-right:1px solid var(--line-strong);
+  transition:background .15s ease-out,color .15s ease-out;
+}
+.mode:last-child{border-right:none}
+.mode:hover{color:var(--text)}
+.mode.is-active{background:var(--accent);color:var(--accent-ink)}
+.mode .kbd{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:16px;height:16px;border:1px solid currentcolor;
+  font-size:9px;line-height:1;
+}
+
+.readout{margin-left:auto;font-size:11px;letter-spacing:.06em;color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ---------- layout ---------- */
+.layout{display:flex;height:calc(100dvh - var(--topbar-h))}
+.panel{
+  width:var(--panel-w);flex:none;
+  background:var(--panel);
+  overflow-y:auto;
+  padding:16px;
+  display:flex;flex-direction:column;gap:20px;
+}
+.panel-left{border-right:1px solid var(--line)}
+.panel-right{border-left:1px solid var(--line)}
+.panel section{display:flex;flex-direction:column;gap:10px}
+.panel section + section{border-top:1px solid var(--line);padding-top:16px}
+
+.label{
+  font-family:var(--font-mono);font-size:10px;font-weight:500;
+  letter-spacing:.14em;text-transform:uppercase;color:var(--text-2);
+}
+
+.stage{position:relative;flex:1;min-width:0;background:var(--canvas-bg)}
+#cv{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair;touch-action:none}
+.hint{
+  position:absolute;left:12px;bottom:10px;
+  font-size:11px;letter-spacing:.06em;color:var(--text-2);
+  background:color-mix(in srgb, var(--panel) 88%, transparent);
+  padding:3px 8px;pointer-events:none;
+}
+
+/* ---------- controls ---------- */
+.row{display:flex;align-items:center;gap:8px}
+.btn-row{display:flex;gap:8px;flex-wrap:wrap}
+
+.btn{
+  font-family:var(--font-mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase;
+  padding:7px 12px;border:1px solid var(--line-strong);color:var(--text);
+  transition:border-color .15s ease-out,background .15s ease-out,color .15s ease-out;
+}
+.btn:hover{border-color:var(--p-ink)}
+.btn:active{background:var(--p-gray-4)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.btn.primary:hover{background:var(--p-orange-deep);border-color:var(--p-orange-deep)}
+.btn:disabled{opacity:.38;cursor:not-allowed;border-color:var(--line-strong)}
+.btn:disabled:hover{border-color:var(--line-strong)}
+.btn.toggle[aria-pressed="true"]{background:var(--p-ink);border-color:var(--p-ink);color:var(--p-gray-1)}
+.btn.ghost-btn{border-color:transparent;color:var(--text-2);text-align:left;padding-left:0}
+.btn.ghost-btn:hover{color:var(--accent);border-color:transparent}
+
+.stepper{display:flex;align-items:stretch;border:1px solid var(--line-strong)}
+.stepper button{width:34px;font-family:var(--font-mono);font-size:14px;transition:background .15s ease-out}
+.stepper button:hover{background:var(--p-gray-4)}
+.stepper output{
+  flex:1;display:flex;align-items:center;justify-content:center;
+  font-family:var(--font-mono);font-size:15px;font-variant-numeric:tabular-nums;
+  border-left:1px solid var(--line-strong);border-right:1px solid var(--line-strong);
+  padding:6px 0;
+}
+
+input[type=range]{width:100%;accent-color:var(--accent);cursor:pointer}
+input[type=number]{
+  width:90px;font-family:var(--font-mono);font-size:12px;font-variant-numeric:tabular-nums;
+  border:1px solid var(--line-strong);padding:6px 8px;background:var(--canvas-bg);
+}
+input[type=number]:focus{border-color:var(--accent);outline:none}
+
+.check{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;min-height:28px}
+.check input{accent-color:var(--accent);width:15px;height:15px;cursor:pointer}
+
+.centers{list-style:none;display:flex;flex-direction:column;gap:2px}
+.centers li{
+  display:flex;align-items:center;gap:8px;
+  font-family:var(--font-mono);font-size:11px;font-variant-numeric:tabular-nums;
+  padding:4px 2px;border-bottom:1px solid var(--line);
+}
+.centers li .tag{color:var(--accent);font-weight:500}
+.centers li .coords{flex:1;color:var(--text-2)}
+.centers li button{color:var(--text-2);font-size:13px;padding:2px 6px;transition:color .15s ease-out}
+.centers li button:hover{color:var(--accent)}
+
+/* ---------- tile library ---------- */
+.tiles{list-style:none;display:flex;flex-direction:column;gap:8px}
+.tile{
+  display:flex;gap:10px;align-items:center;
+  border:1px solid var(--line-strong);padding:8px;
+  cursor:pointer;transition:border-color .15s ease-out,background .15s ease-out;
+}
+.tile:hover{border-color:var(--p-ink)}
+.tile.is-armed{border-color:var(--accent);background:color-mix(in srgb, var(--accent) 7%, var(--panel))}
+.tile-thumb{width:56px;height:56px;flex:none;border:1px solid var(--line);background:var(--canvas-bg)}
+.tile-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.tile-name{
+  font-size:13px;font-weight:500;border:none;background:transparent;
+  border-bottom:1px dashed transparent;padding:1px 0;width:100%;
+}
+.tile-name:hover{border-bottom-color:var(--line-strong)}
+.tile-name:focus{border-bottom-color:var(--accent);outline:none}
+.tile-sub{font-family:var(--font-mono);font-size:10px;letter-spacing:.06em;color:var(--text-2)}
+.tile-ops{display:flex;flex-direction:column;gap:6px;align-items:flex-end}
+.tile-del{color:var(--text-2);font-size:14px;line-height:1;padding:2px 6px;transition:color .15s ease-out}
+.tile-del:hover{color:var(--accent)}
+.swatches{display:flex;gap:3px}
+.swatch{width:12px;height:12px;border:1px solid rgba(23,23,23,.25);cursor:pointer;padding:0}
+.swatch.is-current{outline:2px solid var(--p-ink);outline-offset:1px}
+
+.empty{color:var(--text-2)}
+
+/* ---------- responsive: panels become horizontal strips ---------- */
+@media (max-width: 900px){
+  .topbar{gap:10px;padding:0 10px}
+  .brand h1{font-size:12px}
+  .brand{gap:8px}
+  .mode{padding:10px 8px;gap:5px}
+  .layout{flex-direction:column}
+  .panel{
+    width:100%;flex:none;max-height:132px;
+    flex-direction:row;gap:24px;overflow-x:auto;overflow-y:hidden;
+    padding:10px 12px;
+  }
+  .panel section{min-width:200px}
+  .panel section + section{border-top:none;border-left:1px solid var(--line);padding-top:0;padding-left:16px}
+  .panel-left{order:2;border-right:none;border-top:1px solid var(--line)}
+  .panel-right{order:3;border-left:none;border-top:1px solid var(--line);max-height:176px}
+  .stage{order:1;min-height:300px}
+  .brand-sub,.readout{display:none}
+  .topbar{gap:12px}
+}
+
+@media (prefers-reduced-motion:reduce){
+  *{transition:none!important;animation:none!important}
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-dot" aria-hidden="true"></span>
+    <h1>Zellij Workshop</h1>
+    <span class="brand-sub">n-fold tile laboratory</span>
+  </div>
+  <div class="modes" role="group" aria-label="Editor mode">
+    <button class="mode is-active" data-mode="build" id="mode-build"><span class="kbd" aria-hidden="true">1</span>Build</button>
+    <button class="mode" data-mode="pick" id="mode-pick"><span class="kbd" aria-hidden="true">2</span>Pick</button>
+    <button class="mode" data-mode="compose" id="mode-compose"><span class="kbd" aria-hidden="true">3</span>Compose</button>
+  </div>
+  <div class="readout mono" id="readout">—</div>
+</header>
+
+<div class="layout">
+
+  <!-- ============ left: construction ============ -->
+  <aside class="panel panel-left" aria-label="Construction controls">
+    <section>
+      <h2 class="label">System · Step 1</h2>
+      <div class="stepper">
+        <button id="n-down" aria-label="Decrease fold count">−</button>
+        <output id="n-val" aria-live="polite">4</output>
+        <button id="n-up" aria-label="Increase fold count">+</button>
+      </div>
+      <p class="micro" id="n-info">N-FOLD · ANGLES AT 45° · 8 DIRECTIONS</p>
+    </section>
+
+    <section>
+      <h2 class="label">Starburst · Step 2–3</h2>
+      <p class="micro">N PAIRS OF PARALLEL LINES, 1 UNIT APART</p>
+      <label class="label" for="spacing">Spacing a</label>
+      <input type="range" id="spacing" min="0.6" max="8" step="0.0005" value="3.41421356">
+      <div class="row">
+        <input type="number" id="spacing-num" step="0.001" min="0.1" max="20" value="3.41421" aria-label="Spacing value">
+        <button class="btn ghost-btn" id="spacing-reset" title="Traditional spacing: a = 1 + cot(π/2n)">reset: 1+cot(π/2n)</button>
+      </div>
+    </section>
+
+    <section>
+      <h2 class="label">Arrangement · Step 4</h2>
+      <div class="btn-row">
+        <button class="btn" data-preset="pair">Pair</button>
+        <button class="btn" data-preset="rhombus">Rhombus</button>
+        <button class="btn" data-preset="square">Square</button>
+      </div>
+      <button class="btn toggle" id="add-center" aria-pressed="false">Add centers by click</button>
+      <button class="btn toggle" id="draw-river" aria-pressed="false" title="Draw a river: a closed loop 1 unit wide, from centre to centre">Draw river</button>
+      <ul class="centers" id="centers-list"></ul>
+      <button class="btn ghost-btn" id="clear-centers">Clear centers</button>
+    </section>
+
+    <section>
+      <h2 class="label">View</h2>
+      <label class="check"><input type="checkbox" id="opt-grid" checked> Grid</label>
+      <button class="btn" id="fit-view">Fit view</button>
+      <p class="micro" id="stats">— REGIONS</p>
+    </section>
+
+    <section>
+      <h2 class="label">File</h2>
+      <div class="btn-row">
+        <button class="btn" id="save-project">Save</button>
+        <button class="btn" id="load-project">Load</button>
+      </div>
+      <button class="btn" id="export-svg">Export SVG</button>
+      <input type="file" id="load-file" accept=".json,application/json" hidden>
+      <p class="micro">SAVE/LOAD KEEPS CENTRES, TILE LIBRARY &amp; COMPOSITION · SVG EXPORTS THE COMPOSITION</p>
+    </section>
+  </aside>
+
+  <!-- ============ center: canvas ============ -->
+  <main class="stage">
+    <canvas id="cv"></canvas>
+    <div class="hint mono" id="hint"></div>
+  </main>
+
+  <!-- ============ right: tiles ============ -->
+  <aside class="panel panel-right" aria-label="Tile library and composition">
+    <section id="pick-section">
+      <h2 class="label">Region selection</h2>
+      <p class="micro" id="sel-count">0 REGIONS SELECTED</p>
+      <div class="btn-row">
+        <button class="btn primary" id="make-tile" disabled>Create tile</button>
+        <button class="btn" id="clear-sel" disabled>Clear</button>
+      </div>
+      <p class="micro">CLICK REGIONS IN PICK MODE — JOIN SEVERAL INTO ONE TILE</p>
+    </section>
+
+    <section>
+      <h2 class="label">Tile library</h2>
+      <ul class="tiles" id="tile-list"></ul>
+      <p class="micro empty" id="tiles-empty">NO TILES YET — PICK REGIONS AND CREATE ONE</p>
+    </section>
+
+    <section id="compose-section">
+      <h2 class="label">Compose</h2>
+      <div class="btn-row">
+        <button class="btn" id="rot-neg">−45°</button>
+        <button class="btn" id="rot-pos">+45°</button>
+        <button class="btn" id="reflect">Reflect ⇋</button>
+      </div>
+      <p class="micro" id="sel-inst">NO TILE SELECTED — CLICK ONE TO MOVE OR DELETE IT</p>
+      <button class="btn" id="delete-instance" disabled>Delete selected tile</button>
+      <div class="btn-row">
+        <button class="btn toggle" id="add-starburst" aria-pressed="false" title="Place a free n-fold starburst as a construction aid">+ Starburst</button>
+        <button class="btn toggle" id="add-line" aria-pressed="false" title="Place a straight line (R rotates it)">+ Line</button>
+        <button class="btn toggle" id="draw-tile" aria-pressed="false" title="Draw a new tile by clicking vertices">Draw tile</button>
+      </div>
+      <label class="check"><input type="checkbox" id="opt-mating" checked> Edge-to-edge mating</label>
+      <label class="check"><input type="checkbox" id="opt-snap" checked> Snap to vertices</label>
+      <label class="check"><input type="checkbox" id="opt-construction" checked> Show construction lines</label>
+      <button class="btn ghost-btn" id="clear-compose">Clear composition</button>
+    </section>
+  </aside>
+
+</div>
+
+<noscript><p style="padding:24px">Zellij Workshop needs JavaScript to run.</p></noscript>
+
+<script src="./src/geometry.js"></script>
+<script src="./src/tiles.js"></script>
+<script src="./src/render.js"></script>
+<script src="./src/app.js"></script>
+</body>
+</html>
