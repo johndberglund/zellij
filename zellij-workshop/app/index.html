@@ -265,17 +265,13 @@ input[type=number]:focus{border-color:var(--accent);outline:none}
         <input type="number" id="spacing-num" step="0.001" min="0.1" max="20" value="3.41421" aria-label="Spacing value">
         <button class="btn ghost-btn" id="spacing-reset" title="Traditional spacing: a = 1 + cot(π/2n)">reset: 1+cot(π/2n)</button>
       </div>
+      <button class="btn toggle" id="pick-spacing" aria-pressed="false" title="Click two starburst centres — a becomes the distance between them. Construct the distance first, e.g. by snapping crossings into half a rhombus.">Set a from 2 centres</button>
     </section>
 
     <section>
       <h2 class="label">Arrangement · Step 4</h2>
-      <div class="btn-row">
-        <button class="btn" data-preset="pair">Pair</button>
-        <button class="btn" data-preset="rhombus">Rhombus</button>
-        <button class="btn" data-preset="square">Square</button>
-      </div>
+      <div class="btn-row" id="preset-row"></div>
       <button class="btn toggle" id="add-center" aria-pressed="false">Add centers by click</button>
-      <button class="btn toggle" id="draw-river" aria-pressed="false" title="Draw a river: a closed loop 1 unit wide, from centre to centre">Draw river</button>
       <ul class="centers" id="centers-list"></ul>
       <button class="btn ghost-btn" id="clear-centers">Clear centers</button>
     </section>
@@ -336,6 +332,7 @@ input[type=number]:focus{border-color:var(--accent);outline:none}
         <button class="btn toggle" id="add-starburst" aria-pressed="false" title="Place a free n-fold starburst as a construction aid">+ Starburst</button>
         <button class="btn toggle" id="add-line" aria-pressed="false" title="Place a straight line (R rotates it)">+ Line</button>
         <button class="btn toggle" id="draw-tile" aria-pressed="false" title="Draw a new tile by clicking vertices">Draw tile</button>
+        <button class="btn toggle" id="draw-river" aria-pressed="false" title="Draw a river: a closed loop 1 unit wide, legs one spacing long, from centre to centre">Draw river</button>
       </div>
       <label class="check"><input type="checkbox" id="opt-mating" checked> Edge-to-edge mating</label>
       <label class="check"><input type="checkbox" id="opt-snap" checked> Snap to vertices</label>

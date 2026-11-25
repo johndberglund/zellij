@@ -61,6 +61,7 @@ window.ZW = window.ZW || {};
     drawRivers(ctx, state, ui, view, w, h);
     if (state.mode === 'build') drawCenters(ctx, state, ui, view, w, h);
     if (state.mode === 'build') drawRiverPreview(ctx, state, ui, view, w, h);
+    if (state.mode === 'build') drawSpacingPick(ctx, ui, view, w, h);
     if (ui.ghost) drawGhost(ctx, state, ui, view, w, h);
     if (ui.drawing) drawDrawing(ctx, ui, view, w, h);
     if (ui.marquee) drawMarquee(ctx, ui);
@@ -338,6 +339,36 @@ window.ZW = window.ZW || {};
         ctx.fillStyle = INK;
         ctx.fillText(cand.label, s.x + 10, s.y - 8);
       }
+    }
+  }
+
+  // Two-centre spacing measure: dashed line from the first centre to the
+  // cursor (snapped centre or raw point), with the distance that would
+  // become a.
+  function drawSpacingPick(ctx, ui, view, w, h) {
+    var sp = ui.spacingPick;
+    if (!sp || !sp.first) return;
+    var a = worldToScreen(view, w, h, sp.first);
+    var b = sp.cursor ? worldToScreen(view, w, h, sp.cursor) : a;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = ACCENT;
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    [a, b].forEach(function (s, i) {
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, i === 0 ? 4 : 3, 0, Math.PI * 2);
+      ctx.fillStyle = i === 0 ? ACCENT : 'rgba(23,23,23,0.6)';
+      ctx.fill();
+    });
+    if (sp.cursor) {
+      var d = Math.hypot(sp.cursor.x - sp.first.x, sp.cursor.y - sp.first.y);
+      ctx.font = '500 11px "JetBrains Mono", Menlo, monospace';
+      ctx.fillStyle = INK;
+      ctx.fillText('a = ' + (Math.round(d * 100000) / 100000), b.x + 10, b.y - 8);
     }
   }
 

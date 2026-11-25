@@ -66,9 +66,10 @@ window.ZW = window.ZW || {};
     centerSnapTargets: null,  // crossings of the other starbursts
     dragGrab: null,           // centre→grabbed-crossing offset while dragging
     hoverCrossing: null,      // own-crossing under the cursor (build mode)
-    riverArmed: false,        // river pen active (build mode)
+    riverArmed: false,        // river pen active (compose mode)
     river: null,              // { pts: [], cand } — river being drawn
     selectedRiver: null,
+    spacingPick: null,        // { first, cursor } — measuring a from two centres
     needsDraw: false
   };
 
@@ -90,7 +91,7 @@ window.ZW = window.ZW || {};
     saveProject: $('save-project'), loadProject: $('load-project'),
     loadFile: $('load-file'), exportSvg: $('export-svg'),
     addStarburst: $('add-starburst'), addLine: $('add-line'), drawTile: $('draw-tile'),
-    drawRiver: $('draw-river')
+    drawRiver: $('draw-river'), presetRow: $('preset-row'), pickSpacing: $('pick-spacing')
   };
 
   /* ---------------- arrangement ---------------------------- */
@@ -174,10 +175,10 @@ window.ZW = window.ZW || {};
   }
 
   // Constrain a river leg: direction snaps to the nearest of the 2n
-  // starburst directions, length to the nearest cyclotomic ladder value.
-  // Because the leg runs exactly along a starburst direction, the two
-  // endpoint starbursts' lines in that direction coincide — the river
-  // band is always exactly 1 unit wide.
+  // starburst directions, length is exactly the spacing a (the default
+  // distance between adjacent centres). Because the leg runs exactly
+  // along a starburst direction, the two endpoint starbursts' lines in
+  // that direction coincide — the river band is always exactly 1 unit wide.
   function riverConstrain(from, cursor) {
     var zeta = Math.PI / state.n;
     var dx = cursor.x - from.x, dy = cursor.y - from.y;
@@ -186,16 +187,17 @@ window.ZW = window.ZW || {};
     var t = dx * d.x + dy * d.y;
     if (t < 0) { k += state.n; d = { x: -d.x, y: -d.y }; t = -t; }
     k = ((k % (2 * state.n)) + 2 * state.n) % (2 * state.n);
-    var best = riverLadder().vals[0];
+    var len = state.spacing;
+    var exact = null;          // closed form when the ladder knows this length
     riverLadder().vals.forEach(function (e) {
-      if (Math.abs(e.v - t) < Math.abs(best.v - t)) best = e;
+      if (Math.abs(e.v - len) < 1e-9) exact = e;
     });
     var cand = {
-      x: from.x + d.x * best.v,
-      y: from.y + d.y * best.v,
-      dir: k, len: best.v,
+      x: from.x + d.x * len,
+      y: from.y + d.y * len,
+      dir: k, len: len,
       label: trimDeg(k * 180 / state.n) + '° · L ' +
-             geo.riverLengthLabel(state.n, best)
+             (exact ? geo.riverLengthLabel(state.n, exact) : String(round5(len)))
     };
     // …then let the leg end exactly on an existing centre when close
     var cd = vertexSnapDelta([cand], state.centers);
@@ -233,7 +235,7 @@ window.ZW = window.ZW || {};
     if (!rv.pts.length) {
       rv.pts.push(riverStartSnap(w));
       updateHint('Click the next river vertex — legs snap to the ' + 2 * state.n +
-        ' directions and traditional lengths · Esc cancels');
+        ' directions, one spacing long · Esc cancels');
     } else {
       var p = rv.cand ? { x: rv.cand.x, y: rv.cand.y } : riverConstrain(rv.pts[rv.pts.length - 1], w);
       if (rv.pts.length >= 3) {
@@ -279,10 +281,16 @@ window.ZW = window.ZW || {};
     ui.river = null;
     el.drawRiver.setAttribute('aria-pressed', String(ui.riverArmed));
     if (ui.riverArmed) {
-      ui.addCenterArmed = false;
-      el.addCenter.setAttribute('aria-pressed', 'false');
-      ui.selectedRiver = null;          // the pen takes over from selection
-      if (state.mode !== 'build') setMode('build');
+      ui.armedTileId = null;               // one tool at a time
+      ui.ghost = null;
+      ui.armedExtra = null;
+      ui.ghostExtra = null;
+      ui.drawing = null;
+      el.drawTile.setAttribute('aria-pressed', 'false');
+      el.addStarburst.setAttribute('aria-pressed', 'false');
+      el.addLine.setAttribute('aria-pressed', 'false');
+      refreshTileList();
+      if (state.mode !== 'compose') setMode('compose');
     }
     updateSelInstUI();
     updateHint();
@@ -290,29 +298,85 @@ window.ZW = window.ZW || {};
   }
 
 
+  /* ---------------- spacing by two centres ------------------ */
+
+  // The traditional spacing can be *constructed*: place two starbursts
+  // and drag one by a crossing until it snaps onto the other's — half a
+  // rhombus — then click the two centres and a becomes their distance.
+  function spacingPickClick(p) {
+    var i = centerAt(p.sx, p.sy);
+    if (i == null) { updateHint('Click a starburst centre (construct the distance first, e.g. half a rhombus)'); return; }
+    var c = state.centers[i];
+    if (!ui.spacingPick.first) {
+      ui.spacingPick.first = { x: c.x, y: c.y };
+      updateHint('Now click the second centre — a becomes the distance between them · Esc cancels');
+    } else {
+      var d = Math.hypot(c.x - ui.spacingPick.first.x, c.y - ui.spacingPick.first.y);
+      if (d < 1e-9) { updateHint('That is the same centre — click a different one'); return; }
+      ui.spacingPick = null;
+      el.pickSpacing.setAttribute('aria-pressed', 'false');
+      setSpacing(Math.round(d * 100000) / 100000);
+      updateHint('Spacing a = ' + fmt(d) + ' — the distance between the two centres');
+    }
+    requestDraw();
+  }
+
+
   /* ---------------- presets --------------------------------- */
 
+  // Map preset names from older project files onto the rhombus family.
+  function normPreset(name) {
+    if (name === 'rhombus') return 'rhombus-1';            // the ζ rhombus
+    if (name === 'square') return 'rhombus-' + Math.floor(state.n / 2);
+    return name;
+  }
+
+  // The presets are a pair (half a rhombus) plus the rhombus family:
+  // chains of starbursts whose acute angle is k·ζ for every k with
+  // k·ζ ≤ 90°. When k·ζ happens to equal 90° the rhombus is a square,
+  // but that is incidental — there is no separate square preset.
+  // The family defaults to k = 1 (angle ζ).
   function applyPreset(name) {
+    name = normPreset(name);
     var a = state.spacing, n = state.n;
     if (name === 'pair') {
       state.centers = [{ x: 0, y: 0 }, { x: a, y: 0 }];
-    } else if (name === 'rhombus') {
-      // acute angle 180°/n at the origin: the 45-135-45-135 rhombus for n = 4
-      var c = a * Math.cos(Math.PI / n), s = a * Math.sin(Math.PI / n);
+    } else if (name.indexOf('rhombus-') === 0) {
+      var k = Math.min(Math.max(1, parseInt(name.slice(8), 10) || 1),
+                       Math.floor(n / 2));
+      var th = k * Math.PI / n;                 // acute angle k·ζ at the origin
+      var c = a * Math.cos(th), s = a * Math.sin(th);
       state.centers = [
         { x: 0, y: 0 }, { x: a, y: 0 },
         { x: a + c, y: s }, { x: c, y: s }
       ];
-    } else if (name === 'square') {
-      state.centers = [
-        { x: 0, y: 0 }, { x: a, y: 0 },
-        { x: a, y: a }, { x: 0, y: a }
-      ];
+      name = 'rhombus-' + k;
     }
     state.preset = name;
     rebuild();
     refreshCentersList();
     saveSoon();
+  }
+
+  function presetButton(name, label, title) {
+    var b = document.createElement('button');
+    b.className = 'btn';
+    b.textContent = label;
+    b.title = title;
+    b.addEventListener('click', function () { applyPreset(name); });
+    return b;
+  }
+
+  function refreshPresets() {
+    el.presetRow.innerHTML = '';
+    el.presetRow.appendChild(presetButton('pair', 'Pair',
+      'Two starbursts, one spacing apart — half a rhombus'));
+    for (var k = 1; k <= Math.floor(state.n / 2); k++) {
+      var deg = trimDeg(k * 180 / state.n);
+      el.presetRow.appendChild(presetButton('rhombus-' + k, deg + '°',
+        'Rhombus preset, acute angle ' + deg + '° = ' + k + '·ζ' +
+        (k === 1 ? ' — the default rhombus' : '')));
+    }
   }
 
   function touchCustom() {
@@ -338,24 +402,31 @@ window.ZW = window.ZW || {};
     if (state.mode === 'build') {
       base = ui.riverArmed
         ? (ui.river && ui.river.pts.length
-            ? 'Click the next vertex — legs snap to the ' + (2 * state.n) +
-              ' directions and traditional lengths · click the first point to close · Esc cancels'
-            : 'Click a centre or crossing to start a river loop · Esc or re-click Draw river to finish')
-        : ui.addCenterArmed
-          ? 'Click anywhere to drop a starburst centre · drag to pan'
-          : 'Drag a centre or grab it by a line crossing — snaps to other crossings · drag empty space to pan · scroll to zoom';
+            ? 'Click the next river vertex — legs run exactly one spacing long · click the first point to close · Esc cancels'
+            : 'Click a centre or crossing to start a river loop · legs run exactly one spacing long · Esc or re-click Draw river to finish')
+        : ui.spacingPick
+          ? (ui.spacingPick.first
+              ? 'Click the second centre — a becomes the distance between them · Esc cancels'
+              : 'Click the first of two centres — a becomes their distance (construct it first, e.g. half a rhombus) · Esc cancels')
+          : ui.addCenterArmed
+            ? 'Click anywhere to drop a starburst centre · drag to pan'
+            : 'Drag a centre or grab it by a line crossing — snaps to other crossings · drag empty space to pan · scroll to zoom';
     } else if (state.mode === 'pick') {
       base = 'Click a region to select it · click again to deselect';
     } else {
-      base = ui.drawing
-        ? 'Click tile vertices or line crossings — click the first point again or press Enter to finish · Esc cancels'
-        : ui.armedExtra === 'starburst'
-          ? 'Click to drop a starburst — it snaps to vertices, crossings and lines · Esc or re-click the button to finish'
-          : ui.armedExtra === 'line'
-            ? 'Click to drop a line — select it and press R to rotate, F to flip · Esc or re-click the button to finish'
-            : ui.armedTileId
-              ? 'Click to stamp · hover an edge to mate it · R rotate · F reflect · Esc or re-click the tile to finish'
-              : 'Pick a tile from the library · drag a tile’s middle to snap it, drag a vertex to pin just that point · shift-click or drag empty space for a group';
+      base = ui.riverArmed
+        ? (ui.river && ui.river.pts.length
+            ? 'Click the next river vertex — legs run exactly one spacing long · click the first point to close · Esc cancels'
+            : 'Click a centre or crossing to start a river loop · legs run exactly one spacing long · Esc or re-click Draw river to finish')
+        : ui.drawing
+          ? 'Click tile vertices or line crossings — click the first point again or press Enter to finish · Esc cancels'
+          : ui.armedExtra === 'starburst'
+            ? 'Click to drop a starburst — it snaps to vertices, crossings and lines · Esc or re-click the button to finish'
+            : ui.armedExtra === 'line'
+              ? 'Click to drop a line — select it and press R to rotate, F to flip · Esc or re-click the button to finish'
+              : ui.armedTileId
+                ? 'Click to stamp · hover an edge to mate it · R rotate · F reflect · Esc or re-click the tile to finish'
+                : 'Pick a tile from the library · drag a tile’s middle to snap it, drag a vertex to pin just that point · shift-click or drag empty space for a group';
     }
     el.hint.textContent = extra || base;
     if (extra) {
@@ -1173,8 +1244,8 @@ window.ZW = window.ZW || {};
     if (ev.button !== 0) return;
 
     if (state.mode === 'build') {
-      if (ui.riverArmed) {
-        // clicks place river vertices on pointerup
+      if (ui.riverArmed || ui.spacingPick) {
+        // clicks commit on pointerup
       } else {
         var ci = centerAt(p.sx, p.sy);
         if (ci != null) {
@@ -1204,7 +1275,9 @@ window.ZW = window.ZW || {};
       ui.panning = true;
       ui.panStart = { sx: p.sx, sy: p.sy, cx: state.view.cx, cy: state.view.cy };
     } else if (state.mode === 'compose') {
-      if (ui.armedTileId || ui.armedExtra) {
+      if (ui.riverArmed) {
+        // river vertices commit on pointerup
+      } else if (ui.armedTileId || ui.armedExtra) {
         // stamp / drop on pointerup if it was a click
       } else if (ui.drawing) {
         // add a vertex on pointerup if it was a click
@@ -1243,14 +1316,23 @@ window.ZW = window.ZW || {};
             updateSelInstUI();
             requestDraw();
           } else {
-            // empty canvas: marquee select (pan is space-drag / middle-drag)
-            if (!ev.shiftKey) {
-              ui.selectedInstances = new Set();
-              ui.selectedExtra = null;
+            var rvc = riverAt(w);          // a river band grabs the click before the marquee
+            if (rvc) {
+              ui.selectedRiver = rvc.id;
+              updateHint('River selected — Del removes it · Esc deselects');
+              updateSelInstUI();
+              requestDraw();
+            } else {
+              ui.selectedRiver = null;
+              // empty canvas: marquee select (pan is space-drag / middle-drag)
+              if (!ev.shiftKey) {
+                ui.selectedInstances = new Set();
+                ui.selectedExtra = null;
+              }
+              ui.marquee = { x0: p.sx, y0: p.sy, x1: p.sx, y1: p.sy, additive: ev.shiftKey };
+              updateSelInstUI();
+              requestDraw();
             }
-            ui.marquee = { x0: p.sx, y0: p.sy, x1: p.sx, y1: p.sy, additive: ev.shiftKey };
-            updateSelInstUI();
-            requestDraw();
           }
         }
       }
@@ -1343,7 +1425,7 @@ window.ZW = window.ZW || {};
     }
 
     // hover states
-    if (state.mode === 'build' && ui.riverArmed) {
+    if (ui.riverArmed) {
       if (!ui.river) ui.river = { pts: [], cand: null };
       var rv2 = ui.river;
       if (rv2.pts.length) {
@@ -1363,6 +1445,14 @@ window.ZW = window.ZW || {};
         rv2.cand = riverStartSnap(w);
       }
       canvas.style.cursor = 'copy';
+      requestDraw();
+      return;
+    }
+    if (state.mode === 'build' && ui.spacingPick) {
+      var ciS = centerAt(p.sx, p.sy);
+      ui.spacingPick.cursor = ciS != null
+        ? { x: state.centers[ciS].x, y: state.centers[ciS].y } : w;
+      canvas.style.cursor = ciS != null ? 'copy' : 'crosshair';
       requestDraw();
       return;
     }
@@ -1490,6 +1580,8 @@ window.ZW = window.ZW || {};
     if (state.mode === 'build') {
       if (ui.riverArmed) {
         riverClick(w);
+      } else if (ui.spacingPick) {
+        spacingPickClick(p);
       } else if (ui.addCenterArmed) {
         state.centers.push({ x: Math.round(w.x * 1000) / 1000, y: Math.round(w.y * 1000) / 1000 });
         touchCustom();
@@ -1501,7 +1593,8 @@ window.ZW = window.ZW || {};
       var fi = faceAt(w);
       if (fi != null) toggleFace(fi);
     } else if (state.mode === 'compose') {
-      if (ui.drawing) drawingClick(p);
+      if (ui.riverArmed) riverClick(w);
+      else if (ui.drawing) drawingClick(p);
       else if (ui.armedTileId) stampInstance(w.x, w.y);
       else if (ui.armedExtra) dropExtra();
     }
@@ -1582,6 +1675,11 @@ window.ZW = window.ZW || {};
         updateHint();
       }
       else if (ui.riverArmed) { armRiver(); }
+      else if (ui.spacingPick) {
+        ui.spacingPick = null;
+        el.pickSpacing.setAttribute('aria-pressed', 'false');
+        updateHint();
+      }
       else if (ui.selectedRiver) { ui.selectedRiver = null; updateSelInstUI(); updateHint(); }
       else if (state.selection.size) { state.selection.clear(); updateSelectionUI(); }
       else if (ui.selectedInstances.size || ui.selectedExtra) {
@@ -1623,6 +1721,7 @@ window.ZW = window.ZW || {};
     el.rotNeg.textContent = '−' + trimDeg(deg) + '°';
     el.rotPos.textContent = '+' + trimDeg(deg) + '°';
     rebuild();
+    refreshPresets();
     saveSoon();
   }
   $('n-down').addEventListener('click', function () { setN(state.n - 1); });
@@ -1646,18 +1745,29 @@ window.ZW = window.ZW || {};
     setSpacing(geo.defaultSpacing(state.n));
   });
 
-  document.querySelectorAll('[data-preset]').forEach(function (b) {
-    b.addEventListener('click', function () { applyPreset(b.dataset.preset); });
-  });
-
   el.addCenter.addEventListener('click', function () {
     ui.addCenterArmed = !ui.addCenterArmed;
     el.addCenter.setAttribute('aria-pressed', String(ui.addCenterArmed));
     if (ui.addCenterArmed) {
       if (ui.riverArmed) armRiver();
+      ui.spacingPick = null;
+      el.pickSpacing.setAttribute('aria-pressed', 'false');
       if (state.mode !== 'build') setMode('build');
     }
     updateHint();
+  });
+
+  el.pickSpacing.addEventListener('click', function () {
+    ui.spacingPick = ui.spacingPick ? null : { first: null, cursor: null };
+    el.pickSpacing.setAttribute('aria-pressed', String(!!ui.spacingPick));
+    if (ui.spacingPick) {
+      if (ui.riverArmed) armRiver();
+      ui.addCenterArmed = false;
+      el.addCenter.setAttribute('aria-pressed', 'false');
+      if (state.mode !== 'build') setMode('build');
+    }
+    updateHint();
+    requestDraw();
   });
 
   el.drawRiver.addEventListener('click', armRiver);
@@ -1797,6 +1907,7 @@ window.ZW = window.ZW || {};
         marquee: ui.marquee,
         river: ui.river,
         selectedRiver: ui.selectedRiver,
+        spacingPick: ui.spacingPick,
         centerSnap: ui.centerSnap,
         hoverCrossing: ui.hoverCrossing,
         ghost: ui.ghost
@@ -1856,7 +1967,7 @@ window.ZW = window.ZW || {};
     state.n = Math.min(16, Math.max(2, d.n || 4));
     state.spacing = d.spacing || geo.defaultSpacing(state.n);
     state.centers = d.centers;
-    state.preset = d.preset || null;
+    state.preset = d.preset ? normPreset(d.preset) : null;
     state.tiles = d.tiles;
     state.instances = Array.isArray(d.instances) ? d.instances : [];
     state.extras = Array.isArray(d.extras) ? d.extras : [];
@@ -1880,6 +1991,7 @@ window.ZW = window.ZW || {};
     syncControls();
     rebuild();
     refreshCentersList();
+    refreshPresets();
     refreshTileList();
     updateSelInstUI();
     fitView();
@@ -1999,7 +2111,7 @@ window.ZW = window.ZW || {};
       state.n = Math.min(16, Math.max(2, d.n || 4));
       state.spacing = d.spacing || geo.defaultSpacing(state.n);
       state.centers = d.centers;
-      state.preset = d.preset || null;
+      state.preset = d.preset ? normPreset(d.preset) : null;
       state.tiles = Array.isArray(d.tiles) ? d.tiles : [];
       state.instances = Array.isArray(d.instances) ? d.instances : [];
       state.extras = Array.isArray(d.extras) ? d.extras : [];
@@ -2028,13 +2140,11 @@ window.ZW = window.ZW || {};
 
   function boot() {
     var restored = load();
-    if (!restored) {
-      state.centers = [{ x: 0, y: 0 }, { x: state.spacing, y: 0 }];
-      state.preset = 'pair';
-    }
+    if (!restored) applyPreset('rhombus-1');   // the ζ rhombus is the default arrangement
     syncControls();
     rebuild();
     refreshCentersList();
+    refreshPresets();
     refreshTileList();
     updateSelInstUI();
     fitView();
