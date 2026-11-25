@@ -59,8 +59,8 @@ window.ZW = window.ZW || {};
     if (state.mode === 'compose') drawExtras(ctx, state, ui, view, w, h);
     if (state.mode === 'compose') drawInstances(ctx, state, ui, view, w, h);
     drawRivers(ctx, state, ui, view, w, h);
-    if (state.mode === 'build') drawCenters(ctx, state, ui, view, w, h);
-    if (state.mode === 'build') drawRiverPreview(ctx, state, ui, view, w, h);
+    if (state.mode === 'build' || ui.riverArmed) drawCenters(ctx, state, ui, view, w, h);
+    drawRiverPreview(ctx, state, ui, view, w, h);
     if (state.mode === 'build') drawSpacingPick(ctx, ui, view, w, h);
     if (ui.ghost) drawGhost(ctx, state, ui, view, w, h);
     if (ui.drawing) drawDrawing(ctx, ui, view, w, h);
@@ -302,6 +302,20 @@ window.ZW = window.ZW || {};
     var rv = ui.river;
     if (!rv || !rv.pts.length) return;
     var cand = rv.cand;
+    // midway result: the starbursts each committed vertex will place,
+    // drawn as faint construction lines so the loop's effect is visible
+    // before it is closed
+    ctx.strokeStyle = 'rgba(23,23,23,0.18)';
+    ctx.lineWidth = 1;
+    rv.pts.forEach(function (p) {
+      var lines = ZW.geo.starburstLines(p.x, p.y, state.n);
+      ctx.beginPath();
+      lines.forEach(function (L) {
+        var seg = clipLine(view, w, h, L.nx, L.ny, L.c);
+        if (seg) { ctx.moveTo(seg[0].x, seg[0].y); ctx.lineTo(seg[1].x, seg[1].y); }
+      });
+      ctx.stroke();
+    });
     ctx.lineJoin = 'round';
     traceRiver(ctx, rv.pts, view, w, h, false, cand);
     ctx.strokeStyle = 'rgba(255,103,13,0.15)';
