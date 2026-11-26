@@ -90,6 +90,7 @@ window.ZW = window.ZW || {};
     selInst: $('sel-inst'), deleteInstance: $('delete-instance'),
     saveProject: $('save-project'), loadProject: $('load-project'),
     loadFile: $('load-file'), exportSvg: $('export-svg'),
+    importTiles: $('import-tiles'), importTilesFile: $('import-tiles-file'),
     addStarburst: $('add-starburst'), addLine: $('add-line'), drawTile: $('draw-tile'),
     drawRiver: $('draw-river'), presetRow: $('preset-row'), pickSpacing: $('pick-spacing')
   };
@@ -104,7 +105,7 @@ window.ZW = window.ZW || {};
     } else {
       var lines = [];
       state.centers.forEach(function (c) {
-        lines = lines.concat(geo.starburstLines(c.x, c.y, state.n));
+        lines = lines.concat(geo.starburstLines(c.x, c.y, state.n, c.rot));
       });
       var bb = contentBBox(state.centers);
       var margin = 2.4;
@@ -147,7 +148,7 @@ window.ZW = window.ZW || {};
     state.centers.forEach(function (c, i) {
       if (i === exclude) return;
       targets.push({ x: c.x, y: c.y });
-      lines = lines.concat(geo.starburstLines(c.x, c.y, state.n));
+      lines = lines.concat(geo.starburstLines(c.x, c.y, state.n, c.rot));
     });
     // Every pairwise crossing of the other starbursts' lines — including
     // crossings where the two lines come from *different* starbursts.
@@ -410,7 +411,7 @@ window.ZW = window.ZW || {};
               : 'Click the first of two centres — a becomes their distance (construct it first, e.g. half a rhombus) · Esc cancels')
           : ui.addCenterArmed
             ? 'Click anywhere to drop a starburst centre · drag to pan'
-            : 'Drag a centre or grab it by a line crossing — snaps to other crossings · drag empty space to pan · scroll to zoom';
+            : 'Drag a centre or grab it by a line crossing — snaps to other crossings · hover a centre and press R to twist it ½ζ · drag empty space to pan · scroll to zoom';
     } else if (state.mode === 'pick') {
       base = 'Click a region to select it · click again to deselect';
     } else {
@@ -421,11 +422,11 @@ window.ZW = window.ZW || {};
         : ui.drawing
           ? 'Click tile vertices or line crossings — click the first point again or press Enter to finish · Esc cancels'
           : ui.armedExtra === 'starburst'
-            ? 'Click to drop a starburst — it snaps to vertices, crossings and lines · Esc or re-click the button to finish'
+            ? 'Click to drop a starburst — it snaps to vertices, crossings and lines · select one and press R to twist it ½ζ · Esc or re-click the button to finish'
             : ui.armedExtra === 'line'
               ? 'Click to drop a line — select it and press R to rotate, F to flip · Esc or re-click the button to finish'
               : ui.armedTileId
-                ? 'Click to stamp · hover an edge to mate it · R rotate · F reflect · Esc or re-click the tile to finish'
+                ? 'Click to stamp · hover an edge to mate it · R rotates ½ζ · F reflect · Esc or re-click the tile to finish'
                 : 'Pick a tile from the library · drag a tile’s middle to snap it, drag a vertex to pin just that point · shift-click or drag empty space for a group';
     }
     el.hint.textContent = extra || base;
@@ -661,27 +662,110 @@ window.ZW = window.ZW || {};
     requestDraw();
   }
 
+  // A starburst's line set repeats every ζ unit of rotation, so rot
+  // lives in [0, 1). dir is in ζ units; the R/F step is ½ζ — Castera's
+  // 22.5° twist for n = 4.
+  function normCenterRot(r) {
+    r = ((r % 1) + 1) % 1;
+    return (r < 1e-9 || r > 1 - 1e-9) ? 0 : r;
+  }
+
+  // Degrees display for a ζ rotation: enough decimals to read back
+  // values like 90/7° (12.8571°) for odd n.
+  function rotDegLabel(rotZ) {
+    return String(Math.round(rotZ * 180 / state.n * 10000) / 10000);
+  }
+
+  // '½ζ' etc. when the rotation is an exact quarter-ζ multiple.
+  function zetaFracLabel(rotZ) {
+    var q = Math.round(rotZ * 4);
+    if (Math.abs(rotZ - q / 4) > 1e-9 || q % 4 === 0) return null;
+    return ['', '¼ζ', '½ζ', '¾ζ'][q % 4];
+  }
+
+  function announceCenterRot(i) {
+    var c = state.centers[i];
+    var frac = zetaFracLabel(c.rot || 0);
+    updateHint('SB-' + (i + 1 < 10 ? '0' : '') + (i + 1) + ' rotated to ' +
+      rotDegLabel(c.rot || 0) + '°' + (frac ? ' = ' + frac : ''));
+  }
+
+  function rotateCenter(i, dir) {
+    var c = state.centers[i];
+    if (!c) return;
+    c.rot = normCenterRot((c.rot || 0) + dir);
+    rebuild();
+    refreshCentersList();
+    saveSoon();
+    announceCenterRot(i);
+  }
+
+  // rot in ζ units from the panel input. Degree entries are snapped to
+  // the nearest exact ¼ζ when within typing tolerance, so 12.86 (or
+  // 90/7) on n=7 lands on exactly ½ζ; ζ-unit entries are taken as-is.
+  function setCenterRot(i, zr, snap) {
+    var c = state.centers[i];
+    if (!c || !isFinite(zr)) return;
+    zr = normCenterRot(zr);
+    if (snap) {
+      var k = Math.round(zr * 4);
+      if (Math.abs(zr - k / 4) < 1e-3) zr = normCenterRot(k / 4);
+    }
+    c.rot = zr;
+    rebuild();
+    refreshCentersList();
+    saveSoon();
+    announceCenterRot(i);
+  }
+
+  // Panel input: plain degrees ("22.5"), a fraction ("90/7"), or ζ
+  // units ("0.5ζ", "ζ/2", "z/2"). Returns { v, zeta } or null.
+  function parseRotInput(str) {
+    var s = String(str).trim().toLowerCase().replace(/\s+/g, '');
+    if (!s) return null;
+    var zeta = s.indexOf('ζ') !== -1 || s.indexOf('z') !== -1;
+    if (zeta) {
+      s = s.replace(/[ζz]/g, '');
+      if (s === '') s = '1';
+      else if (s[0] === '/') s = '1' + s;
+    }
+    if (!/^[0-9+\-*/().]+$/.test(s)) return null;
+    var v;
+    try { v = Function('"use strict";return(' + s + ')')(); } catch (e) { return null; }
+    return (typeof v === 'number' && isFinite(v)) ? { v: v, zeta: zeta } : null;
+  }
+
   function rotateArmedOrSelected(dir) {
-    if (ui.armedTileId && ui.ghost) {
-      ui.armedRot += dir;
+    if (state.mode === 'build' && ui.hoverCenter != null) {
+      rotateCenter(ui.hoverCenter, dir / 2);
+    } else if (ui.armedTileId && ui.ghost) {
+      ui.armedRot += dir / 2;               // ½ζ step: Castera's 22.5° at n=4
       ui.ghost.rot = ui.armedRot;
     } else if (ui.selectedExtra) {
       var ex = findExtra(ui.selectedExtra);
-      if (ex && ex.type === 'line') ex.rot += dir;
+      if (ex) ex.rot = ex.type === 'line' ? ex.rot + dir / 2 : normCenterRot(ex.rot + dir / 2);
     } else if (ui.selectedInstances.size) {
-      rotateSelection(dir);
+      rotateSelection(dir / 2);
     } else return;
     requestDraw();
     saveSoon();
   }
 
   function reflectArmedOrSelected() {
-    if (ui.armedTileId && ui.ghost) {
+    if (state.mode === 'build' && ui.hoverCenter != null) {
+      var hc = state.centers[ui.hoverCenter];
+      if (hc) {
+        hc.rot = normCenterRot(-(hc.rot || 0));
+        rebuild();
+        refreshCentersList();
+        saveSoon();
+      }
+    } else if (ui.armedTileId && ui.ghost) {
       ui.armedReflect = !ui.armedReflect;
       ui.ghost.reflect = ui.armedReflect;
     } else if (ui.selectedExtra) {
       var ex = findExtra(ui.selectedExtra);
-      if (ex && ex.type === 'line') ex.rot = -ex.rot;
+      if (ex) ex.rot = ex.type === 'line' ? -ex.rot : normCenterRot(-ex.rot);
     } else if (ui.selectedInstances.size) {
       reflectSelection();
     } else return;
@@ -771,7 +855,8 @@ window.ZW = window.ZW || {};
   }
 
   // Snap a world point while drawing a tile: the closing target (first
-  // clicked point) wins, then vertices/crossings, then skeleton lines.
+  // clicked point) wins, then vertices/crossings (including crossings of
+  // nearby tile edges), then skeleton lines.
   function snapPointForDrawing(w) {
     var pts = ui.drawing ? ui.drawing.pts : [];
     if (pts.length >= 3) {
@@ -779,10 +864,13 @@ window.ZW = window.ZW || {};
       var sc = toScreen(w.x, w.y);
       if (Math.hypot(s0.x - sc.x, s0.y - sc.y) <= 10) return { x: pts[0].x, y: pts[0].y };
     }
-    var vd = state.opts.snap ? vertexSnapDelta([w], collectTargetVertices(null)) : null;
-    if (vd) return { x: w.x + vd.dx, y: w.y + vd.dy };
-    var ld = state.opts.snap ? lineSnapDelta([w], collectTargetLines(null)) : null;
-    if (ld) return { x: w.x + ld.dx, y: w.y + ld.dy };
+    if (state.opts.snap) {
+      var targets = collectTargetVertices(null).concat(crossingTargetsNear(w));
+      var vd = vertexSnapDelta([w], targets);
+      if (vd) return { x: w.x + vd.dx, y: w.y + vd.dy };
+      var ld = lineSnapDelta([w], collectTargetLines(null));
+      if (ld) return { x: w.x + ld.dx, y: w.y + ld.dy };
+    }
     return w;
   }
 
@@ -1000,12 +1088,79 @@ window.ZW = window.ZW || {};
 
   /* ---------------- snapping -------------------------------- */
 
+  // Intersection point of segments s and t (small tolerance at the
+  // ends), or null. Parallel segments never cross.
+  function segCross(s, t) {
+    var ax = s.b.x - s.a.x, ay = s.b.y - s.a.y;
+    var bx = t.b.x - t.a.x, by = t.b.y - t.a.y;
+    var den = ax * by - ay * bx;
+    if (Math.abs(den) < 1e-12) return null;
+    var cx = t.a.x - s.a.x, cy = t.a.y - s.a.y;
+    var u = (cx * by - cy * bx) / den;
+    var v = (cx * ay - cy * ax) / den;
+    if (u < -1e-9 || u > 1 + 1e-9 || v < -1e-9 || v > 1 + 1e-9) return null;
+    return { x: s.a.x + u * ax, y: s.a.y + u * ay };
+  }
+
+  // Crossings of the extras' construction lines with the skeleton and
+  // with each other (a starburst extra's own crossings included). The
+  // extras never pass through the arrangement, so these points are not
+  // in state.verts — but they are exactly where a drawn tile's corners
+  // want to land.
+  function extraCrossingTargets(excludeExtra) {
+    var pts = [];
+    if (!state.extras.length) return pts;
+    var groups = [];
+    state.extras.forEach(function (ex) {
+      if (excludeExtra && ex.id === excludeExtra) return;
+      groups.push(extraSegments(ex));
+    });
+    var skel = skeletonSegments();
+    for (var i = 0; i < groups.length; i++) {
+      for (var k = 0; k < groups[i].length; k++) {
+        var l, p;
+        for (l = 0; l < skel.length; l++) {
+          p = segCross(groups[i][k], skel[l]);
+          if (p) pts.push(p);
+        }
+        for (var j = i; j < groups.length; j++) {
+          for (l = (j === i ? k + 1 : 0); l < groups[j].length; l++) {
+            p = segCross(groups[i][k], groups[j][l]);
+            if (p) pts.push(p);
+          }
+        }
+      }
+    }
+    return pts;
+  }
+
+  // Crossings of target segments (tile edges, skeleton, extras) around
+  // point w — computed locally so the cost stays flat no matter how many
+  // tiles are placed. Any crossing within snap range of w lies on two
+  // segments that both pass within that range of w, so prefiltering the
+  // segments by distance loses nothing.
+  function crossingTargetsNear(w) {
+    var r = SNAP_DIST / state.view.scale;
+    var segs = collectTargetLines(null).filter(function (s) {
+      return geo.distToSegment(w, s.a, s.b) <= r;
+    });
+    var pts = [];
+    for (var i = 0; i < segs.length; i++) {
+      for (var j = i + 1; j < segs.length; j++) {
+        var p = segCross(segs[i], segs[j]);
+        if (p) pts.push(p);
+      }
+    }
+    return pts;
+  }
+
   // Point snap targets: starburst centres, skeleton crossings, extra
   // anchors, and outer vertices of placed tiles. excludeSet: Set of
   // instance ids to skip (e.g. the dragged selection).
   function collectTargetVertices(excludeSet, excludeExtra) {
     var targets = state.centers.slice();
     if (state.verts) targets = targets.concat(state.verts);
+    targets = targets.concat(extraCrossingTargets(excludeExtra));
     state.extras.forEach(function (ex) {
       if (excludeExtra && ex.id === excludeExtra) return;
       targets.push({ x: ex.x, y: ex.y });
@@ -1637,7 +1792,7 @@ window.ZW = window.ZW || {};
     var best = null, bestD = CENTER_HIT;
     for (var i = 0; i < state.centers.length; i++) {
       var c = state.centers[i];
-      var pts = geo.starburstCrossings(c.x, c.y, state.n);
+      var pts = geo.starburstCrossings(c.x, c.y, state.n, c.rot);
       for (var k = 0; k < pts.length; k++) {
         var s = R.worldToScreen(state.view, w, h, pts[k]);
         var d = Math.hypot(s.x - sx, s.y - sy);
@@ -1718,10 +1873,11 @@ window.ZW = window.ZW || {};
     el.nVal.textContent = n;
     var deg = 180 / n;
     el.nInfo.textContent = 'N-FOLD · ANGLES AT ' + trimDeg(deg) + '° · ' + (2 * n) + ' DIRECTIONS';
-    el.rotNeg.textContent = '−' + trimDeg(deg) + '°';
-    el.rotPos.textContent = '+' + trimDeg(deg) + '°';
+    el.rotNeg.textContent = '−' + trimDeg(deg / 2) + '°';
+    el.rotPos.textContent = '+' + trimDeg(deg / 2) + '°';
     rebuild();
     refreshPresets();
+    refreshCentersList();
     saveSoon();
   }
   $('n-down').addEventListener('click', function () { setN(state.n - 1); });
@@ -1805,7 +1961,11 @@ window.ZW = window.ZW || {};
   $('reflect').addEventListener('click', reflectArmedOrSelected);
   $('clear-compose').addEventListener('click', function () {
     state.instances = [];
+    state.extras = [];
+    state.rivers = [];
     ui.selectedInstances = new Set();
+    ui.selectedExtra = null;
+    ui.selectedRiver = null;
     updateSelInstUI();
     requestDraw();
     saveSoon();
@@ -1829,6 +1989,26 @@ window.ZW = window.ZW || {};
       var coords = document.createElement('span');
       coords.className = 'coords';
       coords.textContent = '(' + fmt(c.x) + ', ' + fmt(c.y) + ')';
+      var rotWrap = document.createElement('span');
+      rotWrap.className = 'rot-wrap';
+      var rot = document.createElement('input');
+      rot.className = 'rot';
+      rot.type = 'text';
+      rot.inputMode = 'decimal';
+      rot.autoComplete = 'off';
+      rot.spellcheck = false;
+      rot.value = rotDegLabel(normCenterRot(c.rot || 0));
+      rot.title = 'Rotate this starburst: degrees (22.5 or a fraction like 90/7) ' +
+        'or ζ units (0.5ζ, ζ/2) — one ζ step is ' + rotDegLabel(1) + '° at n=' +
+        state.n + ' and values wrap · hover the centre and press R / ⇧R to step by ½ζ';
+      rot.setAttribute('aria-label', 'Rotation of centre ' + tag.textContent);
+      rot.addEventListener('change', function () {
+        var p = parseRotInput(rot.value);
+        if (p) setCenterRot(i, p.zeta ? p.v : p.v / (180 / state.n), !p.zeta);
+        else rot.value = rotDegLabel(normCenterRot(c.rot || 0));
+      });
+      rotWrap.appendChild(rot);
+      rotWrap.appendChild(document.createTextNode('°'));
       var del = document.createElement('button');
       del.textContent = '×';
       del.title = 'Remove centre';
@@ -1840,7 +2020,8 @@ window.ZW = window.ZW || {};
         refreshCentersList();
         saveSoon();
       });
-      li.appendChild(tag); li.appendChild(coords); li.appendChild(del);
+      li.appendChild(tag); li.appendChild(coords);
+      li.appendChild(rotWrap); li.appendChild(del);
       el.centersList.appendChild(li);
     });
   }
@@ -2020,6 +2201,111 @@ window.ZW = window.ZW || {};
     rd.readAsText(f);
   });
 
+  /* -------- import tiles from another project file ------------ */
+
+  var importTileCounter = 1;
+
+  function freshTileId() {
+    var id;
+    do {
+      id = 'tile-' + Date.now().toString(36) + '-i' + (importTileCounter++);
+    } while (R.tileById(state, id));
+    return id;
+  }
+
+  // Accepts a tile object from any project file; returns a clean copy
+  // or null if the outline data is unusable.
+  function sanitizeTile(raw) {
+    if (!raw || !Array.isArray(raw.loops) || !raw.loops.length) return null;
+    var loops = [];
+    for (var i = 0; i < raw.loops.length; i++) {
+      var loop = raw.loops[i];
+      if (!Array.isArray(loop) || loop.length < 3) return null;
+      var pts = [];
+      for (var j = 0; j < loop.length; j++) {
+        var p = loop[j];
+        if (!p || !isFinite(p.x) || !isFinite(p.y)) return null;
+        pts.push({ x: p.x, y: p.y });
+      }
+      loops.push(pts);
+    }
+    return {
+      id: typeof raw.id === 'string' && raw.id ? raw.id : null,
+      name: typeof raw.name === 'string' && raw.name ? raw.name : 'Tile',
+      vertices: isFinite(raw.vertices) && raw.vertices >= 3 ?
+        raw.vertices : loops[0].length,
+      loops: loops,
+      outerCount: Math.min(loops.length, Math.max(1, raw.outerCount || 1)),
+      color: typeof raw.color === 'string' ? raw.color : T.GLAZES[0]
+    };
+  }
+
+  // Same id + same outline = the same tile (a rename doesn't make it
+  // new), so it is skipped; an id clash with different geometry gets a
+  // fresh id instead. Composition instances are never touched.
+  function mergeTiles(rawTiles) {
+    var byId = {};
+    state.tiles.forEach(function (t) { byId[t.id] = t; });
+    var added = 0, dupes = 0;
+    rawTiles.forEach(function (raw) {
+      var tile = sanitizeTile(raw);
+      if (!tile) return;
+      var existing = tile.id && byId[tile.id];
+      if (existing &&
+          JSON.stringify(existing.loops) === JSON.stringify(tile.loops)) {
+        dupes++;
+        return;
+      }
+      if (!tile.id || existing) tile.id = freshTileId();
+      byId[tile.id] = tile;
+      state.tiles.push(tile);
+      added++;
+    });
+    return { added: added, dupes: dupes };
+  }
+
+  el.importTiles.addEventListener('click', function () { el.importTilesFile.click(); });
+  el.importTilesFile.addEventListener('change', function () {
+    var f = el.importTilesFile.files && el.importTilesFile.files[0];
+    if (!f) return;
+    var rd = new FileReader();
+    rd.onload = function () {
+      try {
+        var d = JSON.parse(rd.result);
+        var rawTiles = Array.isArray(d) ? d : d && d.tiles;
+        if (!Array.isArray(rawTiles)) {
+          updateHint('That file has no tile library in it');
+        } else {
+          var res = mergeTiles(rawTiles);
+          if (res.added) {
+            refreshTileList();
+            saveSoon();
+          }
+          var msg;
+          if (res.added) {
+            msg = 'Added ' + res.added +
+              (res.added === 1 ? ' tile' : ' tiles') + ' to the library';
+            if (res.dupes) msg += ' — ' + res.dupes + ' already there';
+          } else if (res.dupes) {
+            msg = 'Nothing new — all ' + res.dupes +
+              (res.dupes === 1 ? ' tile is' : ' tiles are') +
+              ' already in the library';
+          } else {
+            msg = 'No usable tiles found in that file';
+          }
+          if (!Array.isArray(d) && d && d.n && d.n !== state.n) {
+            msg += ' · drawn for n=' + d.n + ', angles may not mate here';
+          }
+          updateHint(msg);
+        }
+      } catch (e) {
+        updateHint('Could not read that file');
+      }
+      el.importTilesFile.value = '';
+    };
+    rd.readAsText(f);
+  });
+
   // SVG export: the placed tiles as filled vector paths (world y-up,
   // so the group is flipped). With no composition, exports the
   // arrangement regions as outlines instead.
@@ -2128,8 +2414,8 @@ window.ZW = window.ZW || {};
     el.nVal.textContent = state.n;
     var deg = 180 / state.n;
     el.nInfo.textContent = 'N-FOLD · ANGLES AT ' + trimDeg(deg) + '° · ' + (2 * state.n) + ' DIRECTIONS';
-    el.rotNeg.textContent = '−' + trimDeg(deg) + '°';
-    el.rotPos.textContent = '+' + trimDeg(deg) + '°';
+    el.rotNeg.textContent = '−' + trimDeg(deg / 2) + '°';
+    el.rotPos.textContent = '+' + trimDeg(deg / 2) + '°';
     el.spacing.value = state.spacing;
     el.spacingNum.value = round5(state.spacing);
     el.optGrid.checked = state.opts.grid;

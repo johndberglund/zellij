@@ -228,7 +228,7 @@ window.ZW = window.ZW || {};
     ctx.lineWidth = selected ? 1.5 : 1;
     var s = worldToScreen(view, w, h, ex);
     if (ex.type === 'starburst') {
-      var lines = ZW.geo.starburstLines(ex.x, ex.y, state.n);
+      var lines = ZW.geo.starburstLines(ex.x, ex.y, state.n, ex.rot);
       ctx.beginPath();
       lines.forEach(function (L) {
         var seg = clipLine(view, w, h, L.nx, L.ny, L.c);

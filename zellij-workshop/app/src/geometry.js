@@ -9,6 +9,12 @@
    is  θ + π/2,  and the pair sits at offsets  ±0.5  from C,
    so the two lines of each pair are 1 unit apart.
 
+   A starburst may be rotated: rot is measured in ζ units
+   (1 unit = π/n radians, like instance rotations). Because the
+   n directions repeat every π, the line set — and the whole
+   crossing pattern — has period 1 in ζ units. Castera's 4-fold
+   twist of 22.5° is rot = 0.5.
+
    The arrangement of all lines (clipped to a bounding rect) is
    turned into a planar graph and its bounded faces are extracted
    by half-edge traversal.
@@ -23,11 +29,13 @@ window.ZW = window.ZW || {};
 
   /* ---------- starburst construction ----------------------- */
 
-  // All lines of one starburst at (cx, cy) for n folds.
-  function starburstLines(cx, cy, n) {
+  // All lines of one starburst at (cx, cy) for n folds, rotated by
+  // rot ζ-units (directions π·i/n + rot·π/n; rot omitted/0 = classic).
+  function starburstLines(cx, cy, n, rot) {
     var lines = [];
+    var off = (rot || 0) * Math.PI / n;
     for (var i = 0; i < n; i++) {
-      var theta = Math.PI * i / n;        // line direction
+      var theta = Math.PI * i / n + off;  // line direction
       var phi = theta + Math.PI / 2;      // normal direction
       var nx = Math.cos(phi), ny = Math.sin(phi);
       var base = cx * nx + cy * ny;
@@ -54,8 +62,8 @@ window.ZW = window.ZW || {};
   // A starburst's own crossings: every pair of its line families,
   // both offset lines of each — 4·C(n,2) points around the centre.
   // Used as grab handles / snap anchors when moving a starburst.
-  function starburstCrossings(cx, cy, n) {
-    var lines = starburstLines(cx, cy, n);   // [f0+, f0−, f1+, f1−, …]
+  function starburstCrossings(cx, cy, n, rot) {
+    var lines = starburstLines(cx, cy, n, rot);   // [f0+, f0−, f1+, f1−, …]
     var pts = [];
     for (var i = 0; i < n; i++) {
       for (var j = i + 1; j < n; j++) {

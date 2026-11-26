@@ -170,6 +170,13 @@ input[type=number]:focus{border-color:var(--accent);outline:none}
 }
 .centers li .tag{color:var(--accent);font-weight:500}
 .centers li .coords{flex:1;color:var(--text-2)}
+.centers li .rot-wrap{display:flex;align-items:center;gap:2px;color:var(--text-2)}
+.centers li input.rot{
+  width:56px;padding:1px 3px;font-family:var(--font-mono);font-size:11px;
+  font-variant-numeric:tabular-nums;background:var(--canvas-bg);
+  border:1px solid var(--line);
+}
+.centers li input.rot:focus{border-color:var(--accent);outline:none}
 .centers li button{color:var(--text-2);font-size:13px;padding:2px 6px;transition:color .15s ease-out}
 .centers li button:hover{color:var(--accent)}
 
@@ -290,8 +297,10 @@ input[type=number]:focus{border-color:var(--accent);outline:none}
         <button class="btn" id="load-project">Load</button>
       </div>
       <button class="btn" id="export-svg">Export SVG</button>
+      <button class="btn" id="import-tiles">Import tiles…</button>
       <input type="file" id="load-file" accept=".json,application/json" hidden>
-      <p class="micro">SAVE/LOAD KEEPS CENTRES, TILE LIBRARY &amp; COMPOSITION · SVG EXPORTS THE COMPOSITION</p>
+      <input type="file" id="import-tiles-file" accept=".json,application/json" hidden>
+      <p class="micro">SAVE/LOAD KEEPS CENTRES, TILE LIBRARY &amp; COMPOSITION · SVG EXPORTS THE COMPOSITION · IMPORT TILES ADDS ANOTHER PROJECT'S LIBRARY TO THIS ONE</p>
     </section>
   </aside>
 
@@ -322,8 +331,8 @@ input[type=number]:focus{border-color:var(--accent);outline:none}
     <section id="compose-section">
       <h2 class="label">Compose</h2>
       <div class="btn-row">
-        <button class="btn" id="rot-neg">−45°</button>
-        <button class="btn" id="rot-pos">+45°</button>
+        <button class="btn" id="rot-neg">−22.5°</button>
+        <button class="btn" id="rot-pos">+22.5°</button>
         <button class="btn" id="reflect">Reflect ⇋</button>
       </div>
       <p class="micro" id="sel-inst">NO TILE SELECTED — CLICK ONE TO MOVE OR DELETE IT</p>
