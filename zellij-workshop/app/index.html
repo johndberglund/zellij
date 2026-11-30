@@ -180,6 +180,16 @@ input[type=number]:focus{border-color:var(--accent);outline:none}
 .centers li button{color:var(--text-2);font-size:13px;padding:2px 6px;transition:color .15s ease-out}
 .centers li button:hover{color:var(--accent)}
 
+/* ---------- rotation step (ζ/T) ---------- */
+.rot-step-row{align-items:center;margin-top:6px}
+.rot-step-row label{letter-spacing:.08em}
+input.rot-div{
+  width:44px;padding:1px 4px;font-family:var(--font-mono);font-size:11px;
+  font-variant-numeric:tabular-nums;background:var(--canvas-bg);
+  border:1px solid var(--line);text-align:center;
+}
+input.rot-div:focus{border-color:var(--accent);outline:none}
+
 /* ---------- tile library ---------- */
 .tiles{list-style:none;display:flex;flex-direction:column;gap:8px}
 .tile{
@@ -331,9 +341,14 @@ input[type=number]:focus{border-color:var(--accent);outline:none}
     <section id="compose-section">
       <h2 class="label">Compose</h2>
       <div class="btn-row">
-        <button class="btn" id="rot-neg">−22.5°</button>
-        <button class="btn" id="rot-pos">+22.5°</button>
+        <button class="btn" id="rot-neg">−45°</button>
+        <button class="btn" id="rot-pos">+45°</button>
         <button class="btn" id="reflect">Reflect ⇋</button>
+      </div>
+      <div class="btn-row rot-step-row">
+        <label class="micro" for="rot-div">ROTATE STEP&nbsp;ζ/T&nbsp;=</label>
+        <input class="rot-div" id="rot-div" value="1" inputmode="decimal" aria-label="Rotation step divisor T — R rotates by zeta over T">
+        <span class="micro" id="rot-div-echo">ζ</span>
       </div>
       <p class="micro" id="sel-inst">NO TILE SELECTED — CLICK ONE TO MOVE OR DELETE IT</p>
       <button class="btn" id="delete-instance" disabled>Delete selected tile</button>
@@ -342,7 +357,14 @@ input[type=number]:focus{border-color:var(--accent);outline:none}
         <button class="btn toggle" id="add-line" aria-pressed="false" title="Place a straight line (R rotates it)">+ Line</button>
         <button class="btn toggle" id="draw-tile" aria-pressed="false" title="Draw a new tile by clicking vertices">Draw tile</button>
         <button class="btn toggle" id="draw-river" aria-pressed="false" title="Draw a river: a closed loop 1 unit wide, legs one spacing long, from centre to centre">Draw river</button>
+        <button class="btn toggle" id="add-symmetry" aria-pressed="false" title="Place a symmetry centre: stamps repeat by C_b rotations, or D_b rotations + reflections (F toggles, R aligns, b in the petals box)">+ Symmetry</button>
       </div>
+      <div class="btn-row rot-step-row">
+        <label class="micro" for="petals">STARBURST PETALS b&nbsp;=</label>
+        <input class="rot-div" id="petals" inputmode="numeric" aria-label="Petals of starburst extras — blank means n; a multiple of n makes a rosette">
+        <span class="micro" id="petals-echo"></span>
+      </div>
+      <button class="btn" id="port-extras" title="Turn every starburst extra into a real build-mode centre (its lines then cut the arrangement); lines stay as construction aids">Port starbursts → build</button>
       <label class="check"><input type="checkbox" id="opt-mating" checked> Edge-to-edge mating</label>
       <label class="check"><input type="checkbox" id="opt-snap" checked> Snap to vertices</label>
       <label class="check"><input type="checkbox" id="opt-construction" checked> Show construction lines</label>

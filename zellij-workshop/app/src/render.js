@@ -56,7 +56,8 @@ window.ZW = window.ZW || {};
       drawLines(ctx, state, view, w, h);
     }
     if (state.mode === 'pick') drawFaces(ctx, state, ui, view, w, h);
-    if (state.mode === 'compose') drawExtras(ctx, state, ui, view, w, h);
+    drawExtras(ctx, state, ui, view, w, h);
+    drawSymmetry(ctx, state, ui, view, w, h);
     if (state.mode === 'compose') drawInstances(ctx, state, ui, view, w, h);
     drawRivers(ctx, state, ui, view, w, h);
     if (state.mode === 'build' || ui.riverArmed) drawCenters(ctx, state, ui, view, w, h);
@@ -228,7 +229,7 @@ window.ZW = window.ZW || {};
     ctx.lineWidth = selected ? 1.5 : 1;
     var s = worldToScreen(view, w, h, ex);
     if (ex.type === 'starburst') {
-      var lines = ZW.geo.starburstLines(ex.x, ex.y, state.n, ex.rot);
+      var lines = ZW.geo.starburstLines(ex.x, ex.y, ex.petals || state.n, ex.rot);
       ctx.beginPath();
       lines.forEach(function (L) {
         var seg = clipLine(view, w, h, L.nx, L.ny, L.c);
@@ -261,6 +262,46 @@ window.ZW = window.ZW || {};
       drawExtra(ctx, state, ex, view, w, h, ui.selectedExtra === ex.id, false);
     });
     if (ui.ghostExtra) drawExtra(ctx, state, ui.ghostExtra, view, w, h, false, true);
+  }
+
+  /* ---------- symmetry centre (C_b / D_b) -------------------- */
+
+  function drawSymmetry(ctx, state, ui, view, w, h) {
+    var s = state.symmetry;
+    if (!s || state.mode !== 'compose') return;
+    var selected = !!ui.symSelected;
+    var col = selected ? ACCENT : 'rgba(15,111,106,0.9)';
+    var ctr = worldToScreen(view, w, h, s);
+    // reflection lines for the dihedral kind
+    if (s.kind === 'D') {
+      ctx.save();
+      ctx.strokeStyle = selected ? 'rgba(255,103,13,0.5)' : 'rgba(15,111,106,0.35)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([7, 5]);
+      ctx.beginPath();
+      for (var k = 0; k < s.b; k++) {
+        var ang = ((s.rot || 0) + k * state.n / s.b) * Math.PI / state.n;
+        var nx = -Math.sin(ang), ny = Math.cos(ang);
+        var seg = clipLine(view, w, h, nx, ny, s.x * nx + s.y * ny);
+        if (seg) { ctx.moveTo(seg[0].x, seg[0].y); ctx.lineTo(seg[1].x, seg[1].y); }
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+    ctx.beginPath();
+    ctx.arc(ctr.x, ctr.y, selected ? 7 : 5.5, 0, Math.PI * 2);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(ctr.x, ctr.y, 2, 0, Math.PI * 2);
+    ctx.fillStyle = col;
+    ctx.fill();
+    ctx.font = '500 10px "JetBrains Mono", Menlo, monospace';
+    ctx.textBaseline = 'bottom';
+    ctx.fillStyle = col;
+    ctx.fillText(s.kind + '_' + s.b, ctr.x + 9, ctr.y - 7);
   }
 
   /* ---------- rivers ---------------------------------------- */
@@ -439,24 +480,25 @@ window.ZW = window.ZW || {};
   function drawGhost(ctx, state, ui, view, w, h) {
     var tile = tileById(state, ui.ghost.tileId);
     if (!tile) return;
-    var inst = {
-      x: ui.ghost.x, y: ui.ghost.y,
-      rot: ui.ghost.rot, reflect: ui.ghost.reflect
-    };
-    var loops = tile.loops.map(function (loop) {
-      return ZW.tiles.transformLoop(loop, inst, state.n);
+    // with a symmetry centre active, preview every copy the stamp makes
+    var copies = (ui.ghostCopies && ui.ghostCopies.length) ? ui.ghostCopies : [ui.ghost];
+    copies.forEach(function (cp, ci) {
+      var inst = { x: cp.x, y: cp.y, rot: cp.rot, reflect: cp.reflect };
+      var loops = tile.loops.map(function (loop) {
+        return ZW.tiles.transformLoop(loop, inst, state.n);
+      });
+      ctx.beginPath();
+      loops.forEach(function (loop) { tracePoly(ctx, loop, view, w, h); });
+      ctx.globalAlpha = ui.ghost.mateEdge && ci === 0 ? 0.7 : 0.45;
+      ctx.fillStyle = tile.color;
+      ctx.fill('evenodd');
+      ctx.globalAlpha = 1;
+      ctx.setLineDash(ui.ghost.mateEdge && ci === 0 ? [] : [5, 4]);
+      ctx.strokeStyle = ACCENT;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.setLineDash([]);
     });
-    ctx.beginPath();
-    loops.forEach(function (loop) { tracePoly(ctx, loop, view, w, h); });
-    ctx.globalAlpha = ui.ghost.mateEdge ? 0.7 : 0.45;
-    ctx.fillStyle = tile.color;
-    ctx.fill('evenodd');
-    ctx.globalAlpha = 1;
-    ctx.setLineDash(ui.ghost.mateEdge ? [] : [5, 4]);
-    ctx.strokeStyle = ACCENT;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.setLineDash([]);
     // highlight the shared edge when the ghost is mated to it:
     // ink core over a white halo, readable on any glaze colour
     if (ui.ghost.mateEdge) {

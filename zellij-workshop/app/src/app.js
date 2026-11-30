@@ -35,6 +35,7 @@ window.ZW = window.ZW || {};
     instances: [],
     extras: [],              // compose-mode construction aids (starburst/line)
     rivers: [],              // closed 1-unit-wide loops between starburst centres
+    symmetry: null,          // compose stamping symmetry {x, y, kind:'C'|'D', b, rot}
     mode: 'build',
     opts: { grid: true, snap: true, construction: true, mating: true },
     view: R.createView()
@@ -44,10 +45,16 @@ window.ZW = window.ZW || {};
     hoverFace: null,
     hoverCenter: null,
     dragCenter: null,
+    rotDiv: 1,
+    extraPetals: 0,
     selectedInstances: new Set(),
     selectedExtra: null,
     armedTileId: null,
     armedExtra: null,         // 'starburst' | 'line' | null
+    armedExtraRot: 0,         // rotation applied to the next dropped extra
+    symArmed: false,          // symmetry-placement tool active
+    symSelected: false,       // the symmetry centre is selected
+    dragSym: null,
     armedRot: 0,
     armedReflect: false,
     ghost: null,
@@ -85,6 +92,8 @@ window.ZW = window.ZW || {};
     selCount: $('sel-count'), makeTile: $('make-tile'), clearSel: $('clear-sel'),
     tileList: $('tile-list'), tilesEmpty: $('tiles-empty'),
     rotNeg: $('rot-neg'), rotPos: $('rot-pos'),
+    rotDiv: $('rot-div'), rotDivEcho: $('rot-div-echo'),
+    petals: $('petals'), petalsEcho: $('petals-echo'),
     optGrid: $('opt-grid'), optSnap: $('opt-snap'), optConstruction: $('opt-construction'),
     optMating: $('opt-mating'),
     selInst: $('sel-inst'), deleteInstance: $('delete-instance'),
@@ -92,6 +101,7 @@ window.ZW = window.ZW || {};
     loadFile: $('load-file'), exportSvg: $('export-svg'),
     importTiles: $('import-tiles'), importTilesFile: $('import-tiles-file'),
     addStarburst: $('add-starburst'), addLine: $('add-line'), drawTile: $('draw-tile'),
+    portExtras: $('port-extras'), addSymmetry: $('add-symmetry'),
     drawRiver: $('draw-river'), presetRow: $('preset-row'), pickSpacing: $('pick-spacing')
   };
 
@@ -105,7 +115,7 @@ window.ZW = window.ZW || {};
     } else {
       var lines = [];
       state.centers.forEach(function (c) {
-        lines = lines.concat(geo.starburstLines(c.x, c.y, state.n, c.rot));
+        lines = lines.concat(geo.starburstLines(c.x, c.y, c.petals || state.n, c.rot));
       });
       var bb = contentBBox(state.centers);
       var margin = 2.4;
@@ -148,7 +158,7 @@ window.ZW = window.ZW || {};
     state.centers.forEach(function (c, i) {
       if (i === exclude) return;
       targets.push({ x: c.x, y: c.y });
-      lines = lines.concat(geo.starburstLines(c.x, c.y, state.n, c.rot));
+      lines = lines.concat(geo.starburstLines(c.x, c.y, c.petals || state.n, c.rot));
     });
     // Every pairwise crossing of the other starbursts' lines — including
     // crossings where the two lines come from *different* starbursts.
@@ -411,7 +421,7 @@ window.ZW = window.ZW || {};
               : 'Click the first of two centres — a becomes their distance (construct it first, e.g. half a rhombus) · Esc cancels')
           : ui.addCenterArmed
             ? 'Click anywhere to drop a starburst centre · drag to pan'
-            : 'Drag a centre or grab it by a line crossing — snaps to other crossings · hover a centre and press R to twist it ½ζ · drag empty space to pan · scroll to zoom';
+            : 'Drag a centre or grab it by a line crossing — snaps to other crossings · hover a centre and press R to twist it ' + rotStepLabel() + ' · drag empty space to pan · scroll to zoom';
     } else if (state.mode === 'pick') {
       base = 'Click a region to select it · click again to deselect';
     } else {
@@ -421,12 +431,14 @@ window.ZW = window.ZW || {};
             : 'Click a centre or crossing to start a river loop · legs run exactly one spacing long · Esc or re-click Draw river to finish')
         : ui.drawing
           ? 'Click tile vertices or line crossings — click the first point again or press Enter to finish · Esc cancels'
-          : ui.armedExtra === 'starburst'
-            ? 'Click to drop a starburst — it snaps to vertices, crossings and lines · select one and press R to twist it ½ζ · Esc or re-click the button to finish'
+          : ui.symArmed
+            ? 'Click to place the symmetry centre — stamps then repeat by C_b rotations (F on the selected centre adds reflections, R aligns, b in the petals box) · Esc or re-click the button to finish'
+            : ui.armedExtra === 'starburst'
+            ? 'Click to drop a starburst — it snaps to vertices, crossings and lines · select one and press R to twist it ' + rotStepLabel() + ' · Esc or re-click the button to finish'
             : ui.armedExtra === 'line'
-              ? 'Click to drop a line — select it and press R to rotate, F to flip · Esc or re-click the button to finish'
+              ? 'Click to drop a line — R rotates it first (ghost shows the angle), select a placed line and press R to rotate, F to flip · Esc or re-click the button to finish'
               : ui.armedTileId
-                ? 'Click to stamp · hover an edge to mate it · R rotates ½ζ · F reflect · Esc or re-click the tile to finish'
+                ? 'Click to stamp · hover an edge to mate it · R rotates ' + rotStepLabel() + ' · F reflect · Esc or re-click the tile to finish'
                 : 'Pick a tile from the library · drag a tile’s middle to snap it, drag a vertex to pin just that point · shift-click or drag empty space for a group';
     }
     el.hint.textContent = extra || base;
@@ -649,6 +661,8 @@ window.ZW = window.ZW || {};
     ui.armedReflect = false;
     ui.armedExtra = null;
     ui.ghostExtra = null;
+    ui.symArmed = false;
+    el.addSymmetry.setAttribute('aria-pressed', 'false');
     ui.drawing = null;
     el.drawTile.setAttribute('aria-pressed', 'false');
     el.addStarburst.setAttribute('aria-pressed', 'false');
@@ -668,21 +682,30 @@ window.ZW = window.ZW || {};
     // The ghost is the placement preview: commit exactly what is shown
     // (mated / vertex-snapped transform), not the raw cursor point.
     var g = ui.ghost && ui.ghost.tileId === ui.armedTileId ? ui.ghost : null;
-    state.instances.push({
-      id: 'inst-' + (nextInstance++),
-      tileId: ui.armedTileId,
+    var base = {
       x: g ? g.x : x,
       y: g ? g.y : y,
       rot: g ? g.rot : ui.armedRot,
       reflect: g ? g.reflect : ui.armedReflect
+    };
+    var copies = symmetryCopies(base);
+    copies.forEach(function (cp) {
+      state.instances.push({
+        id: 'inst-' + (nextInstance++),
+        tileId: ui.armedTileId,
+        x: cp.x, y: cp.y, rot: cp.rot, reflect: cp.reflect
+      });
     });
+    if (copies.length > 1) {
+      updateHint(copies.length + ' tiles stamped (' + symLabel() + ' symmetry)');
+    }
     saveSoon();
     requestDraw();
   }
 
   // A starburst's line set repeats every ζ unit of rotation, so rot
-  // lives in [0, 1). dir is in ζ units; the R/F step is ½ζ — Castera's
-  // 22.5° twist for n = 4.
+  // lives in [0, 1). dir is in ζ units; the R/F step is ζ/T (T from
+  // the rot-div box, default 1; T=2 gives Castera's 22.5° at n=4).
   function normCenterRot(r) {
     r = ((r % 1) + 1) % 1;
     return (r < 1e-9 || r > 1 - 1e-9) ? 0 : r;
@@ -753,17 +776,71 @@ window.ZW = window.ZW || {};
     return (typeof v === 'number' && isFinite(v)) ? { v: v, zeta: zeta } : null;
   }
 
+  // Rotation step for R / ⇧R and the rotate buttons, in ζ units:
+  // one ζ by default, ζ/T when the T box says so.
+  function rotStep() {
+    var t = ui.rotDiv;
+    return (typeof t === 'number' && isFinite(t) && t > 0) ? 1 / t : 1;
+  }
+
+  function rotStepLabel() {
+    var t = ui.rotDiv;
+    return (t === 1) ? 'ζ' : 'ζ/' + t;
+  }
+
+  function updateRotStepUI() {
+    var deg = 180 / state.n * rotStep();
+    el.rotNeg.textContent = '−' + trimDeg(deg) + '°';
+    el.rotPos.textContent = '+' + trimDeg(deg) + '°';
+    if (document.activeElement !== el.rotDiv) el.rotDiv.value = String(ui.rotDiv);
+    el.rotDivEcho.textContent = rotStepLabel();
+  }
+
+  // Petal count for starburst extras: blank box = n-fold (follows the
+  // project), a number makes b-fold rosette starbursts.
+  function pendingPetals() {
+    var v = ui.extraPetals;
+    return (typeof v === 'number' && isFinite(v) && v >= 2) ? Math.round(v) : state.n;
+  }
+
+  function updatePetalsUI() {
+    var ex = ui.selectedExtra ? findExtra(ui.selectedExtra) : null;
+    var selStar = ex && ex.type === 'starburst';
+    var selSym = ui.symSelected && state.symmetry;
+    if (document.activeElement !== el.petals) {
+      el.petals.value = selSym
+        ? String(state.symmetry.b)
+        : selStar
+          ? String(ex.petals || state.n)
+          : (ui.extraPetals ? String(ui.extraPetals) : '');
+    }
+    el.petalsEcho.textContent = selSym
+      ? 'symmetry: b=' + state.symmetry.b
+      : selStar
+        ? 'selected: b=' + (ex.petals || state.n)
+        : 'new: b=' + pendingPetals();
+  }
+
   function rotateArmedOrSelected(dir) {
+    var step = dir * rotStep();
     if (state.mode === 'build' && ui.hoverCenter != null) {
-      rotateCenter(ui.hoverCenter, dir / 2);
+      rotateCenter(ui.hoverCenter, step);
     } else if (ui.armedTileId && ui.ghost) {
-      ui.armedRot += dir / 2;               // ½ζ step: Castera's 22.5° at n=4
+      ui.armedRot += step;
       ui.ghost.rot = ui.armedRot;
+    } else if (ui.armedExtra) {
+      ui.armedExtraRot = ui.armedExtra === 'line'
+        ? ui.armedExtraRot + step
+        : normCenterRot(ui.armedExtraRot + step);
+      if (ui.ghostExtra) ui.ghostExtra.rot = ui.armedExtraRot;
+    } else if (ui.symSelected && state.symmetry) {
+      state.symmetry.rot = normSymRot((state.symmetry.rot || 0) + step);
+      updateSelInstUI();
     } else if (ui.selectedExtra) {
       var ex = findExtra(ui.selectedExtra);
-      if (ex) ex.rot = ex.type === 'line' ? ex.rot + dir / 2 : normCenterRot(ex.rot + dir / 2);
+      if (ex) ex.rot = ex.type === 'line' ? ex.rot + step : normCenterRot(ex.rot + step);
     } else if (ui.selectedInstances.size) {
-      rotateSelection(dir / 2);
+      rotateSelection(step);
     } else return;
     requestDraw();
     saveSoon();
@@ -779,8 +856,22 @@ window.ZW = window.ZW || {};
         saveSoon();
       }
     } else if (ui.armedTileId && ui.ghost) {
+      // mirror the ghost over the horizontal axis, like the group flip
       ui.armedReflect = !ui.armedReflect;
+      ui.armedRot = -ui.armedRot;
       ui.ghost.reflect = ui.armedReflect;
+      ui.ghost.rot = ui.armedRot;
+    } else if (ui.armedExtra) {
+      ui.armedExtraRot = ui.armedExtra === 'line'
+        ? -ui.armedExtraRot
+        : normCenterRot(-ui.armedExtraRot);
+      if (ui.ghostExtra) ui.ghostExtra.rot = ui.armedExtraRot;
+    } else if (ui.symSelected && state.symmetry) {
+      // F toggles the symmetry kind: cyclic <-> dihedral
+      state.symmetry.kind = state.symmetry.kind === 'D' ? 'C' : 'D';
+      updateSelInstUI();
+      updateHint('Symmetry is now ' + symLabel() +
+        (state.symmetry.kind === 'D' ? ' — rotations + reflections' : ' — rotations only'));
     } else if (ui.selectedExtra) {
       var ex = findExtra(ui.selectedExtra);
       if (ex) ex.rot = ex.type === 'line' ? -ex.rot : normCenterRot(-ex.rot);
@@ -819,9 +910,12 @@ window.ZW = window.ZW || {};
       ui.ghostExtra = null;
     } else {
       ui.armedExtra = type;
+      ui.armedExtraRot = 0;
       ui.armedTileId = null;
       ui.ghost = null;
       ui.drawing = null;
+      ui.symArmed = false;
+      el.addSymmetry.setAttribute('aria-pressed', 'false');
       el.drawTile.setAttribute('aria-pressed', 'false');
       refreshTileList();
       if (state.mode !== 'compose') setMode('compose');
@@ -832,15 +926,106 @@ window.ZW = window.ZW || {};
     requestDraw();
   }
 
+  /* ---------------- symmetry centre tool --------------------- */
+
+  function armSymmetry() {
+    ui.symArmed = !ui.symArmed;
+    if (ui.symArmed) {
+      ui.armedTileId = null;
+      ui.ghost = null;
+      ui.armedExtra = null;
+      ui.ghostExtra = null;
+      ui.drawing = null;
+      el.drawTile.setAttribute('aria-pressed', 'false');
+      el.addStarburst.setAttribute('aria-pressed', 'false');
+      el.addLine.setAttribute('aria-pressed', 'false');
+      refreshTileList();
+      if (state.mode !== 'compose') setMode('compose');
+    }
+    el.addSymmetry.setAttribute('aria-pressed', String(ui.symArmed));
+    updateHint();
+    requestDraw();
+  }
+
+  // Place (or move) the symmetry centre; keeps kind/b/alignment.
+  function placeSymmetry(w) {
+    var p = { x: w.x, y: w.y };
+    if (state.opts.snap) {
+      var sd = pointSnapDelta(p);
+      if (sd) { p.x += sd.dx; p.y += sd.dy; }
+    }
+    if (state.symmetry) {
+      state.symmetry.x = p.x;
+      state.symmetry.y = p.y;
+    } else {
+      state.symmetry = { x: p.x, y: p.y, kind: 'D', b: state.n, rot: 0 };
+    }
+    ui.symSelected = true;
+    ui.selectedInstances = new Set();
+    ui.selectedExtra = null;
+    updateSelInstUI();
+    saveSoon();
+    updateHint('Symmetry ' + symLabel() + ' at (' + fmt(p.x) + ', ' + fmt(p.y) +
+      ') — stamps repeat by ' + (state.symmetry.kind === 'D' ? 'rotations + reflections' : 'rotations') +
+      ' · R aligns · F toggles C/D · b in the petals box · Del removes');
+  }
+
+  // Hit-test the symmetry marker (compose mode).
+  function symAt(w) {
+    var s = state.symmetry;
+    if (!s) return false;
+    return Math.hypot(w.x - s.x, w.y - s.y) <= CENTER_HIT / state.view.scale;
+  }
+
   function dropExtra() {
     var g = ui.ghostExtra;
     if (!g) return;
-    state.extras.push({
+    var rec = {
       id: 'extra-' + (nextExtra++),
-      type: g.type, x: g.x, y: g.y, rot: 0
-    });
+      type: g.type, x: g.x, y: g.y, rot: g.rot || 0
+    };
+    if (g.type === 'starburst' && g.petals && g.petals !== state.n) rec.petals = g.petals;
+    state.extras.push(rec);
     saveSoon();
     requestDraw();
+  }
+
+  // Turn every starburst extra into a real build-mode centre, so its
+  // lines cut the arrangement and its regions become pickable tiles.
+  // Line extras stay — build mode has no line entity; they remain
+  // visible construction aids in every mode.
+  function portExtrasToBuild() {
+    var moved = 0;
+    var remaining = [];
+    state.extras.forEach(function (ex) {
+      if (ex.type === 'starburst') {
+        var c = { x: ex.x, y: ex.y };
+        var r = normCenterRot(ex.rot || 0);
+        if (r) c.rot = r;
+        if (ex.petals && ex.petals !== state.n) c.petals = ex.petals;
+        state.centers.push(c);
+        moved++;
+      } else {
+        remaining.push(ex);
+      }
+    });
+    var kept = remaining.length;
+    if (!moved) {
+      updateHint(kept
+        ? 'Only lines among the extras — they stay construction aids, nothing to port'
+        : 'No construction extras to port');
+      return;
+    }
+    state.extras = remaining;
+    if (ui.selectedExtra && !findExtra(ui.selectedExtra)) ui.selectedExtra = null;
+    rebuild();
+    refreshCentersList();
+    updateSelInstUI();
+    saveSoon();
+    updateHint(moved +
+      (moved === 1 ? ' starburst is now a build centre' : ' starbursts are now build centres') +
+      ' — their lines cut the arrangement (see pick mode)' +
+      (kept ? ' · ' + kept + (kept === 1 ? ' line stays' : ' lines stay') + ' as extras' : ''));
   }
 
   // Hit-test a construction aid: starbursts at their centre anchor,
@@ -966,6 +1151,8 @@ window.ZW = window.ZW || {};
       ui.ghost = null;
       ui.armedExtra = null;
       ui.ghostExtra = null;
+      ui.symArmed = false;
+      el.addSymmetry.setAttribute('aria-pressed', 'false');
       el.addStarburst.setAttribute('aria-pressed', 'false');
       el.addLine.setAttribute('aria-pressed', 'false');
       el.drawTile.setAttribute('aria-pressed', 'true');
@@ -984,6 +1171,11 @@ window.ZW = window.ZW || {};
 
   function deleteSelected() {
     var did = false;
+    if (ui.symSelected && state.symmetry) {
+      state.symmetry = null;
+      ui.symSelected = false;
+      did = true;
+    }
     if (ui.selectedInstances.size) {
       state.instances = state.instances.filter(function (i) {
         return !ui.selectedInstances.has(i.id);
@@ -1009,7 +1201,13 @@ window.ZW = window.ZW || {};
 
   function updateSelInstUI() {
     var k = ui.selectedInstances.size;
-    if (ui.selectedRiver) {
+    updatePetalsUI();
+    if (ui.symSelected && state.symmetry) {
+      el.selInst.textContent = 'SYMMETRY ' + symLabel() +
+        ' SELECTED · DRAG TO MOVE · R ALIGN · F C/D · B IN PETALS BOX · DEL REMOVES';
+      el.deleteInstance.disabled = false;
+      el.deleteInstance.textContent = 'Delete symmetry centre';
+    } else if (ui.selectedRiver) {
       el.selInst.textContent = 'RIVER SELECTED · DEL REMOVES IT · ESC DESELECTS';
       el.deleteInstance.disabled = false;
       el.deleteInstance.textContent = 'Delete river';
@@ -1040,6 +1238,63 @@ window.ZW = window.ZW || {};
     }
   }
 
+  /* ---------------- symmetry stamping (C_b / D_b) ------------ */
+
+  // The symmetry centre's alignment has period π/b (the reflection
+  // lines repeat), i.e. n/b in ζ units.
+  function normSymRot(r) {
+    var per = state.n / state.symmetry.b;
+    r = ((r % per) + per) % per;
+    return (r < 1e-9 || r > per - 1e-9) ? 0 : r;
+  }
+
+  function symLabel() {
+    var s = state.symmetry;
+    return s ? s.kind + '_' + s.b : '';
+  }
+
+  function rotAboutSym(g, s, dZeta) {
+    var ang = dZeta * Math.PI / state.n;
+    var c = Math.cos(ang), si = Math.sin(ang);
+    var dx = g.x - s.x, dy = g.y - s.y;
+    return { x: s.x + c * dx - si * dy, y: s.y + si * dx + c * dy,
+             rot: g.rot + dZeta, reflect: g.reflect };
+  }
+
+  // Mirror over the alignment line through s: orientation becomes
+  // R(2φ−θ)·F^(f+1) (same conjugation as the group flip).
+  function mirrorOverSym(g, s) {
+    var ang = (s.rot || 0) * Math.PI / state.n;
+    var c = Math.cos(ang), si = Math.sin(ang);
+    var dx = g.x - s.x, dy = g.y - s.y;
+    var u = c * dx + si * dy;          // along the line
+    var v = -si * dx + c * dy;         // across the line
+    return { x: s.x + c * u + si * v, y: s.y + si * u - c * v,
+             rot: 2 * (s.rot || 0) - g.rot, reflect: !g.reflect };
+  }
+
+  // All distinct placements the active symmetry makes of a stamp:
+  // b rotations for C_b, plus their mirrors for D_b.
+  function symmetryCopies(g) {
+    var s = state.symmetry;
+    if (!s) return [g];
+    var out = [], seen = {};
+    function push(cp) {
+      var key = Math.round(cp.x * 1e6) + ':' + Math.round(cp.y * 1e6) + ':' +
+        Math.round((((cp.rot % (2 * state.n)) + 2 * state.n) % (2 * state.n)) * 1e6) + ':' +
+        (cp.reflect ? 1 : 0);
+      if (seen[key]) return;
+      seen[key] = 1;
+      out.push(cp);
+    }
+    var step = 2 * state.n / s.b;
+    for (var k = 0; k < s.b; k++) {
+      push(rotAboutSym(g, s, k * step));
+      if (s.kind === 'D') push(rotAboutSym(mirrorOverSym(g, s), s, k * step));
+    }
+    return out;
+  }
+
   /* ---------------- group actions --------------------------- */
 
   function selectionCentroid() {
@@ -1062,10 +1317,13 @@ window.ZW = window.ZW || {};
   }
 
   function reflectSelection() {
-    // mirror the group over the horizontal line through its centroid
+    // mirror the group over the horizontal line through its centroid:
+    // positions flip in y, and each instance's rotation negates as its
+    // reflection toggles — M·R(θ)·F^f = R(−θ)·F^(f+1)
     var c = selectionCentroid();
     eachSelectedInstance(function (inst) {
       inst.y = 2 * c.y - inst.y;
+      inst.rot = ((-(inst.rot) % (2 * state.n)) + 2 * state.n) % (2 * state.n);
       inst.reflect = !inst.reflect;
     });
   }
@@ -1229,7 +1487,7 @@ window.ZW = window.ZW || {};
 
   function extraSegments(ex) {
     if (ex.type === 'starburst') {
-      return geo.starburstLines(ex.x, ex.y, state.n).map(function (L) {
+      return geo.starburstLines(ex.x, ex.y, ex.petals || state.n, ex.rot).map(function (L) {
         return longSegment(L.nx, L.ny, L.c);
       });
     }
@@ -1458,11 +1716,21 @@ window.ZW = window.ZW || {};
     } else if (state.mode === 'compose') {
       if (ui.riverArmed) {
         // river vertices commit on pointerup
-      } else if (ui.armedTileId || ui.armedExtra) {
-        // stamp / drop on pointerup if it was a click
+      } else if (ui.armedTileId || ui.armedExtra || ui.symArmed) {
+        // stamp / drop / place on pointerup if it was a click
       } else if (ui.drawing) {
         // add a vertex on pointerup if it was a click
       } else {
+        if (symAt(w)) {
+          ui.symSelected = true;
+          ui.selectedInstances = new Set();
+          ui.selectedExtra = null;
+          ui.dragSym = { startX: w.x, startY: w.y, ox: state.symmetry.x, oy: state.symmetry.y };
+          updateSelInstUI();
+          requestDraw();
+          return;
+        }
+        ui.symSelected = false;
         var inst = instanceAt(w);
         if (inst) {
           if (ev.shiftKey) {
@@ -1598,6 +1866,19 @@ window.ZW = window.ZW || {};
       }
       return;
     }
+    if (ui.dragSym) {
+      var ds = state.symmetry;
+      if (ds) {
+        ds.x = ui.dragSym.ox + (w.x - ui.dragSym.startX);
+        ds.y = ui.dragSym.oy + (w.y - ui.dragSym.startY);
+        if (state.opts.snap) {
+          var sd3 = pointSnapDelta({ x: ds.x, y: ds.y });
+          if (sd3) { ds.x += sd3.dx; ds.y += sd3.dy; }
+        }
+        requestDraw();
+      }
+      return;
+    }
     if (ui.marquee) {
       ui.marquee.x1 = p.sx;
       ui.marquee.y1 = p.sy;
@@ -1683,6 +1964,7 @@ window.ZW = window.ZW || {};
         }
       }
       ui.ghost = ghost;
+      ui.ghostCopies = symmetryCopies(ghost);
       requestDraw();
     }
     if (ui.armedExtra && state.mode === 'compose') {
@@ -1691,7 +1973,8 @@ window.ZW = window.ZW || {};
         var gsd = pointSnapDelta(gp);
         if (gsd) { gp.x += gsd.dx; gp.y += gsd.dy; }
       }
-      ui.ghostExtra = { type: ui.armedExtra, x: gp.x, y: gp.y, rot: 0 };
+      ui.ghostExtra = { type: ui.armedExtra, x: gp.x, y: gp.y,
+        rot: ui.armedExtraRot, petals: pendingPetals() };
       requestDraw();
     } else if (ui.ghostExtra) {
       ui.ghostExtra = null;
@@ -1735,6 +2018,7 @@ window.ZW = window.ZW || {};
       return;
     }
     if (ui.dragExtra) { ui.dragExtra = null; saveSoon(); return; }
+    if (ui.dragSym) { ui.dragSym = null; saveSoon(); return; }
     if (ui.marquee) {
       var m = ui.marquee;
       ui.marquee = null;
@@ -1776,6 +2060,7 @@ window.ZW = window.ZW || {};
     } else if (state.mode === 'compose') {
       if (ui.riverArmed) riverClick(w);
       else if (ui.drawing) drawingClick(p);
+      else if (ui.symArmed) placeSymmetry(w);
       else if (ui.armedTileId) stampInstance(w.x, w.y);
       else if (ui.armedExtra) dropExtra();
     }
@@ -1818,7 +2103,7 @@ window.ZW = window.ZW || {};
     var best = null, bestD = CENTER_HIT;
     for (var i = 0; i < state.centers.length; i++) {
       var c = state.centers[i];
-      var pts = geo.starburstCrossings(c.x, c.y, state.n, c.rot);
+      var pts = geo.starburstCrossings(c.x, c.y, c.petals || state.n, c.rot);
       for (var k = 0; k < pts.length; k++) {
         var s = R.worldToScreen(state.view, w, h, pts[k]);
         var d = Math.hypot(s.x - sx, s.y - sy);
@@ -1851,6 +2136,8 @@ window.ZW = window.ZW || {};
         el.addLine.setAttribute('aria-pressed', 'false');
         updateHint();
       }
+      else if (ui.symArmed) { armSymmetry(); }
+      else if (ui.symSelected) { ui.symSelected = false; updateSelInstUI(); }
       else if (ui.river && ui.river.pts.length) {
         ui.river = { pts: [], cand: null };
         updateHint();
@@ -1899,8 +2186,8 @@ window.ZW = window.ZW || {};
     el.nVal.textContent = n;
     var deg = 180 / n;
     el.nInfo.textContent = 'N-FOLD · ANGLES AT ' + trimDeg(deg) + '° · ' + (2 * n) + ' DIRECTIONS';
-    el.rotNeg.textContent = '−' + trimDeg(deg / 2) + '°';
-    el.rotPos.textContent = '+' + trimDeg(deg / 2) + '°';
+    updateRotStepUI();
+    updatePetalsUI();
     rebuild();
     refreshPresets();
     refreshCentersList();
@@ -1984,11 +2271,47 @@ window.ZW = window.ZW || {};
 
   el.rotNeg.addEventListener('click', function () { rotateArmedOrSelected(-1); });
   el.rotPos.addEventListener('click', function () { rotateArmedOrSelected(1); });
+  el.rotDiv.addEventListener('change', function () {
+    var v = parseFloat(String(el.rotDiv.value).replace(',', '.'));
+    ui.rotDiv = (isFinite(v) && v > 0) ? v : 1;
+    updateRotStepUI();
+    updateHint('Rotation step is ' + rotStepLabel() + ' = ' +
+      trimDeg(180 / state.n * rotStep()) + '° per press');
+  });
+  el.petals.addEventListener('change', function () {
+    var v = parseInt(el.petals.value, 10);
+    var ex = ui.selectedExtra ? findExtra(ui.selectedExtra) : null;
+    if (ui.symSelected && state.symmetry) {
+      if (isFinite(v) && v >= 1) {
+        state.symmetry.b = Math.min(64, v);
+        state.symmetry.rot = normSymRot(state.symmetry.rot || 0);
+        saveSoon();
+        updateHint('Symmetry is now ' + symLabel());
+      }
+    } else if (ex && ex.type === 'starburst') {
+      if (isFinite(v) && v >= 2) ex.petals = Math.min(64, v);
+      else delete ex.petals;
+      saveSoon();
+      updateHint('Starburst now has ' + (ex.petals || state.n) + ' petals');
+    } else {
+      ui.extraPetals = (isFinite(v) && v >= 2) ? Math.min(64, v) : 0;
+      updateHint(ui.extraPetals
+        ? 'New starbursts will have ' + ui.extraPetals + ' petals'
+        : 'New starbursts follow the project n=' + state.n);
+    }
+    if (ui.ghostExtra && ui.ghostExtra.type === 'starburst') {
+      ui.ghostExtra.petals = pendingPetals();
+    }
+    updatePetalsUI();
+    requestDraw();
+  });
   $('reflect').addEventListener('click', reflectArmedOrSelected);
   $('clear-compose').addEventListener('click', function () {
     state.instances = [];
     state.extras = [];
     state.rivers = [];
+    state.symmetry = null;
+    ui.symSelected = false;
     ui.selectedInstances = new Set();
     ui.selectedExtra = null;
     ui.selectedRiver = null;
@@ -2001,6 +2324,8 @@ window.ZW = window.ZW || {};
 
   el.addStarburst.addEventListener('click', function () { armExtra('starburst'); });
   el.addLine.addEventListener('click', function () { armExtra('line'); });
+  el.portExtras.addEventListener('click', portExtrasToBuild);
+  el.addSymmetry.addEventListener('click', armSymmetry);
   el.drawTile.addEventListener('click', toggleDrawing);
 
   /* ---------------- helpers ---------------------------------- */
@@ -2026,7 +2351,7 @@ window.ZW = window.ZW || {};
       rot.value = rotDegLabel(normCenterRot(c.rot || 0));
       rot.title = 'Rotate this starburst: degrees (22.5 or a fraction like 90/7) ' +
         'or ζ units (0.5ζ, ζ/2) — one ζ step is ' + rotDegLabel(1) + '° at n=' +
-        state.n + ' and values wrap · hover the centre and press R / ⇧R to step by ½ζ';
+        state.n + ' and values wrap · hover the centre and press R / ⇧R to step by ' + rotStepLabel();
       rot.setAttribute('aria-label', 'Rotation of centre ' + tag.textContent);
       rot.addEventListener('change', function () {
         var p = parseRotInput(rot.value);
@@ -2117,7 +2442,9 @@ window.ZW = window.ZW || {};
         spacingPick: ui.spacingPick,
         centerSnap: ui.centerSnap,
         hoverCrossing: ui.hoverCrossing,
-        ghost: ui.ghost
+        ghost: ui.ghost,
+        ghostCopies: ui.ghostCopies,
+        symSelected: ui.symSelected
       });
     });
   }
@@ -2140,6 +2467,7 @@ window.ZW = window.ZW || {};
       instances: state.instances,
       extras: state.extras,
       rivers: state.rivers,
+      symmetry: state.symmetry,
       opts: state.opts
     };
   }
@@ -2179,6 +2507,15 @@ window.ZW = window.ZW || {};
     state.instances = Array.isArray(d.instances) ? d.instances : [];
     state.extras = Array.isArray(d.extras) ? d.extras : [];
     state.rivers = Array.isArray(d.rivers) ? d.rivers : [];
+    state.symmetry = (d.symmetry && isFinite(d.symmetry.x) && isFinite(d.symmetry.y) &&
+      (d.symmetry.kind === 'C' || d.symmetry.kind === 'D') &&
+      isFinite(d.symmetry.b) && d.symmetry.b >= 1)
+      ? { x: d.symmetry.x, y: d.symmetry.y, kind: d.symmetry.kind,
+          b: Math.round(d.symmetry.b), rot: d.symmetry.rot || 0 }
+      : null;
+    ui.symArmed = false;
+    ui.symSelected = false;
+    el.addSymmetry.setAttribute('aria-pressed', 'false');
     if (d.opts) state.opts = Object.assign(state.opts, d.opts);
     bumpCounters();
     // transient UI back to neutral
@@ -2456,8 +2793,8 @@ window.ZW = window.ZW || {};
     el.nVal.textContent = state.n;
     var deg = 180 / state.n;
     el.nInfo.textContent = 'N-FOLD · ANGLES AT ' + trimDeg(deg) + '° · ' + (2 * state.n) + ' DIRECTIONS';
-    el.rotNeg.textContent = '−' + trimDeg(deg / 2) + '°';
-    el.rotPos.textContent = '+' + trimDeg(deg / 2) + '°';
+    updateRotStepUI();
+    updatePetalsUI();
     el.spacing.value = state.spacing;
     el.spacingNum.value = round5(state.spacing);
     el.optGrid.checked = state.opts.grid;
