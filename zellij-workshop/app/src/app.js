@@ -483,16 +483,34 @@ window.ZW = window.ZW || {};
     el.clearSel.disabled = k === 0;
   }
 
+  // Distance (world units) below which a new tile that isn't an exact
+  // match still gets called out as suspiciously similar to an existing
+  // one. Scales with the spacing so it means "a few percent of a unit
+  // cell" at any scale.
+  function shapeCloseEps() {
+    return Math.max(0.05, 0.03 * state.spacing);
+  }
+
   function createTileFromSelection() {
     if (!state.selection.size) return;
     var tile = T.createTile(state.faces, state.selection, state.verts);
     if (!tile) { updateHint('Selection has no closed outline'); return; }
-    state.tiles.push(tile);
+    var match = T.findShapeMatch(state.tiles, tile.loops, shapeCloseEps());
     state.selection.clear();
     updateSelectionUI();
+    if (match.exact) {
+      if (ui.armedTileId !== match.exact.id) armTile(match.exact.id);
+      updateHint('Same shape as “' + match.exact.name +
+        '” — already in the library, that one is armed');
+      return;
+    }
+    state.tiles.push(tile);
     refreshTileList();
     saveSoon();
-    updateHint('Tile “' + tile.name + '” added to the library');
+    updateHint(match.close
+      ? 'Tile “' + tile.name + '” added — but it’s ' + match.close.dist.toFixed(3) +
+        ' from “' + match.close.tile.name + '”, likely a duplicate'
+      : 'Tile “' + tile.name + '” added to the library');
   }
 
   /* ---------------- library --------------------------------- */
@@ -901,10 +919,18 @@ window.ZW = window.ZW || {};
     if (pts.length >= 3) {
       var tile = T.tileFromPoints(pts);
       if (tile) {
-        state.tiles.push(tile);
-        refreshTileList();
-        msg = 'Tile “' + tile.name + '” added to the library';
-        saveSoon();
+        var match = T.findShapeMatch(state.tiles, tile.loops, shapeCloseEps());
+        if (match.exact) {
+          msg = 'Same shape as “' + match.exact.name + '” — already in the library, nothing added';
+        } else {
+          state.tiles.push(tile);
+          refreshTileList();
+          msg = match.close
+            ? 'Tile “' + tile.name + '” added — but it’s ' + match.close.dist.toFixed(3) +
+              ' from “' + match.close.tile.name + '”, likely a duplicate'
+            : 'Tile “' + tile.name + '” added to the library';
+          saveSoon();
+        }
       } else {
         msg = 'Those points don’t make a closed tile';
       }
@@ -2240,13 +2266,16 @@ window.ZW = window.ZW || {};
     };
   }
 
-  // Same id + same outline = the same tile (a rename doesn't make it
-  // new), so it is skipped; an id clash with different geometry gets a
-  // fresh id instead. Composition instances are never touched.
+  // Same shape = the same tile, whatever the ids or vertex order:
+  // exact shape matches are skipped (a rename in either file survives
+  // too), an id clash with different geometry gets a fresh id instead,
+  // and geometry that comes suspiciously close to an existing tile is
+  // added but reported. Composition instances are never touched.
   function mergeTiles(rawTiles) {
     var byId = {};
     state.tiles.forEach(function (t) { byId[t.id] = t; });
-    var added = 0, dupes = 0;
+    var added = 0, dupes = 0, near = [];
+    var closeEps = shapeCloseEps();
     rawTiles.forEach(function (raw) {
       var tile = sanitizeTile(raw);
       if (!tile) return;
@@ -2256,12 +2285,18 @@ window.ZW = window.ZW || {};
         dupes++;
         return;
       }
+      var match = T.findShapeMatch(state.tiles, tile.loops, closeEps);
+      if (match.exact) { dupes++; return; }
       if (!tile.id || existing) tile.id = freshTileId();
       byId[tile.id] = tile;
       state.tiles.push(tile);
       added++;
+      if (match.close) {
+        near.push({ name: tile.name, other: match.close.tile.name,
+                    dist: match.close.dist });
+      }
     });
-    return { added: added, dupes: dupes };
+    return { added: added, dupes: dupes, near: near };
   }
 
   el.importTiles.addEventListener('click', function () { el.importTilesFile.click(); });
@@ -2284,7 +2319,7 @@ window.ZW = window.ZW || {};
           var msg;
           if (res.added) {
             msg = 'Added ' + res.added +
-              (res.added === 1 ? ' tile' : ' tiles') + ' to the library';
+              (res.added === 1 ? ' tile' : ' tiles');
             if (res.dupes) msg += ' — ' + res.dupes + ' already there';
           } else if (res.dupes) {
             msg = 'Nothing new — all ' + res.dupes +
@@ -2292,6 +2327,13 @@ window.ZW = window.ZW || {};
               ' already in the library';
           } else {
             msg = 'No usable tiles found in that file';
+          }
+          if (res.near && res.near.length) {
+            msg += ' · very close to existing: ' +
+              res.near.slice(0, 2).map(function (n) {
+                return '“' + n.name + '”≈“' + n.other + '” ' + n.dist.toFixed(3);
+              }).join(', ') +
+              (res.near.length > 2 ? ' +' + (res.near.length - 2) : '');
           }
           if (!Array.isArray(d) && d && d.n && d.n !== state.n) {
             msg += ' · drawn for n=' + d.n + ', angles may not mate here';

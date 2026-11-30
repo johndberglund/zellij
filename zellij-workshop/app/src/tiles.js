@@ -216,6 +216,86 @@ window.ZW = window.ZW || {};
     return best;
   }
 
+  /* ---------- duplicate shape detection ---------------------- */
+
+  // Max vertex-to-vertex distance between two loops over the best
+  // alignment: any cyclic shift, either winding, any rotation
+  // (translation is already gone — loops are centroid-relative).
+  // Different vertex counts -> Infinity. `cap` lets callers bail out
+  // as soon as the distance can't beat it.
+  function loopDistance(a, b, cap) {
+    var m = a.length;
+    if (m !== b.length || m < 3) return Infinity;
+    cap = cap || Infinity;
+    var best = Infinity;
+    var ux = a[1].x - a[0].x, uy = a[1].y - a[0].y;
+    var lu = Math.hypot(ux, uy);
+    if (lu < 1e-12) return Infinity;
+    for (var rev = 0; rev < 2; rev++) {
+      var q = rev ? [b[0]].concat(b.slice(1).reverse()) : b;
+      for (var s = 0; s < m; s++) {
+        var v0 = q[s], v1 = q[(s + 1) % m];
+        var vx = v1.x - v0.x, vy = v1.y - v0.y;
+        var lv = Math.hypot(vx, vy);
+        if (lv < 1e-12) continue;
+        var ang = Math.atan2(uy, ux) - Math.atan2(vy, vx);
+        var ca = Math.cos(ang), sa = Math.sin(ang);
+        var d2 = 0;
+        for (var i = 0; i < m; i++) {
+          var px = q[(i + s) % m].x - v0.x, py = q[(i + s) % m].y - v0.y;
+          var dx = ca * px - sa * py - (a[i].x - a[0].x);
+          var dy = sa * px + ca * py - (a[i].y - a[0].y);
+          var dd = dx * dx + dy * dy;
+          if (dd > d2) d2 = dd;
+          if (d2 >= best || d2 >= cap * cap) break;
+        }
+        var d = Math.sqrt(d2);
+        if (d < best) best = d;
+        if (best === 0) return 0;
+      }
+    }
+    return best;
+  }
+
+  // Distance between two tile shapes: ~0 = the same tile drawn
+  // twice (float noise); small = same angles and proportions but
+  // slightly different size (suspiciously similar); Infinity =
+  // clearly different shapes. Compared loop by loop, so loop counts
+  // and vertex counts must agree.
+  function shapeDistance(tileA, tileB, cap) {
+    var la = tileA.loops, lb = tileB.loops;
+    if (!la || !lb || la.length !== lb.length) return Infinity;
+    cap = cap || Infinity;
+    var d = 0;
+    for (var i = 0; i < la.length; i++) {
+      var dl = loopDistance(la[i], lb[i], cap);
+      if (dl > d) d = dl;
+      if (d >= cap) break;
+    }
+    return d;
+  }
+
+  // Two tiles are the same shape well below this distance (picked /
+  // imported geometry that snaps exactly agrees to ~1e-13).
+  var SHAPE_EXACT_EPS = 1e-6;
+
+  // Scan a library for a tile with the same shape as `loops`.
+  // Returns { exact, close } — exact within SHAPE_EXACT_EPS (same
+  // shape, full stop), close the nearest match within closeEps
+  // (suspiciously similar, worth a warning).
+  function findShapeMatch(tiles, loops, closeEps) {
+    var probe = { loops: loops };
+    var exact = null, close = null;
+    for (var i = 0; i < tiles.length; i++) {
+      var d = shapeDistance(tiles[i], probe, closeEps);
+      if (d < SHAPE_EXACT_EPS) { exact = tiles[i]; break; }
+      if (d < closeEps && (!close || d < close.dist)) {
+        close = { tile: tiles[i], dist: d };
+      }
+    }
+    return { exact: exact, close: close };
+  }
+
   /* ---------- tile factory ---------------------------------- */
 
   var nextTileNumber = 1;
@@ -308,6 +388,10 @@ window.ZW = window.ZW || {};
     transformLoop: transformLoop,
     tileEdges: tileEdges,
     mateToEdge: mateToEdge,
+    loopDistance: loopDistance,
+    shapeDistance: shapeDistance,
+    findShapeMatch: findShapeMatch,
+    SHAPE_EXACT_EPS: SHAPE_EXACT_EPS,
     createTile: createTile
   };
 })(window.ZW);
