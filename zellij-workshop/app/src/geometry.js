@@ -170,8 +170,17 @@ window.ZW = window.ZW || {};
       }
     }
 
-    // 3. Half-edge structure: every edge in both directions, outgoing
-    //    half-edges sorted counter-clockwise around each vertex.
+    return { verts: verts, edges: edges, faces: buildFaces(verts, edges) };
+  }
+
+  /* ---------- shared planar-graph face walk ------------------ */
+
+  // verts/edges (any planar graph) -> bounded CCW faces by half-edge
+  // traversal. From half-edge u→v, continue at v with the half-edge just
+  // before the twin (v→u) in CCW order: the face stays on the left, so
+  // bounded faces come out CCW with positive area.
+  function buildFaces(verts, edges) {
+    var i, j, k;
     var adj = verts.map(function () { return []; });
     edges.forEach(function (e, id) {
       var A = verts[e.a], B = verts[e.b];
@@ -182,9 +191,6 @@ window.ZW = window.ZW || {};
       list.sort(function (p, q) { return p.ang - q.ang; });
     });
 
-    // 4. Face walk. From half-edge u→v, continue at v with the half-edge
-    //    just before the twin (v→u) in CCW order: the face stays on the
-    //    left, so bounded faces come out CCW with positive area.
     var visited = new Set();
     var faces = [];
 
@@ -227,7 +233,130 @@ window.ZW = window.ZW || {};
       }
     }
 
-    return { verts: verts, edges: edges, faces: faces };
+    return faces;
+  }
+
+  /* ---------- segment arrangement ----------------------------- */
+
+  // Intersection parameters of segments s and t: proper crossings and
+  // collinear shared endpoints (overlaps, T-junctions). Appends the
+  // parameter(s) on s to ps and on t to pt.
+  function segCrossParams(s, t, ps, pt) {
+    var ax = s.b.x - s.a.x, ay = s.b.y - s.a.y;
+    var bx = t.b.x - t.a.x, by = t.b.y - t.a.y;
+    var cx = t.a.x - s.a.x, cy = t.a.y - s.a.y;
+    var den = ax * by - ay * bx;
+    if (Math.abs(den) < 1e-12) {
+      var la2 = ax * ax + ay * ay, lb2 = bx * bx + by * by;
+      if (la2 < 1e-18 || lb2 < 1e-18) return;
+      if (Math.abs(cx * ay - cy * ax) > 1e-9) return;    // parallel, distinct
+      function clip01(v) { return v >= -1e-9 && v <= 1 + 1e-9 ? Math.min(1, Math.max(0, v)) : null; }
+      var u;
+      u = clip01((cx * ax + cy * ay) / la2);
+      if (u !== null) ps.push(u);
+      u = clip01(((t.b.x - s.a.x) * ax + (t.b.y - s.a.y) * ay) / la2);
+      if (u !== null) ps.push(u);
+      u = clip01((-cx * bx - cy * by) / lb2);
+      if (u !== null) pt.push(u);
+      u = clip01(((s.b.x - t.a.x) * bx + (s.b.y - t.a.y) * by) / lb2);
+      if (u !== null) pt.push(u);
+      return;
+    }
+    var u = (cx * by - cy * bx) / den;
+    var v = (cx * ay - cy * ax) / den;
+    if (u < -1e-9 || u > 1 + 1e-9 || v < -1e-9 || v > 1 + 1e-9) return;
+    ps.push(u);
+    pt.push(v);
+  }
+
+  // Arrangement of a set of finite SEGMENTS clipped to rect: every pair
+  // intersected (uniform-grid pruning), split at the crossings, then the
+  // shared face walk. Unlike computeArrangement (infinite lines), this
+  // cuts regions with bounded edges — used by pick mode so areas bounded
+  // by tile edges become pickable regions too. Coincident sub-segments
+  // (mated tile edges) merge through the shared edge-key dedupe.
+  // segments: [{a:{x,y}, b:{x,y}}]; rect closes the outer faces.
+  function computeSegmentArrangement(segments, rect) {
+    var verts = [];
+    var vertexIds = new Map();
+    var edgeKeys = new Set();
+    var edges = [];
+
+    function vertexId(x, y) {
+      var key = Math.round(x * 1e6) + ':' + Math.round(y * 1e6);
+      var id = vertexIds.get(key);
+      if (id === undefined) {
+        id = verts.length;
+        verts.push({ x: x, y: y });
+        vertexIds.set(key, id);
+      }
+      return id;
+    }
+
+    if (!segments.length) return { verts: verts, edges: edges, faces: [] };
+
+    // uniform grid over the rect; segments go into every cell their
+    // bounding box touches (clamped), only for pair pruning
+    var CELLS = 128;
+    var spanX = Math.max(rect.maxX - rect.minX, 1e-6);
+    var spanY = Math.max(rect.maxY - rect.minY, 1e-6);
+    var cw = spanX / CELLS, ch = spanY / CELLS;
+    var grid = new Map();
+    function cellKey(ix, iy) { return ix * 100003 + iy; }
+    var params = segments.map(function () { return []; });
+    segments.forEach(function (s, si) {
+      var ix0 = Math.max(0, Math.floor((Math.min(s.a.x, s.b.x) - rect.minX) / cw));
+      var ix1 = Math.min(CELLS - 1, Math.floor((Math.max(s.a.x, s.b.x) - rect.minX) / cw));
+      var iy0 = Math.max(0, Math.floor((Math.min(s.a.y, s.b.y) - rect.minY) / ch));
+      var iy1 = Math.min(CELLS - 1, Math.floor((Math.max(s.a.y, s.b.y) - rect.minY) / ch));
+      for (var ix = ix0; ix <= ix1; ix++) {
+        for (var iy = iy0; iy <= iy1; iy++) {
+          var key = cellKey(ix, iy);
+          if (!grid.has(key)) grid.set(key, []);
+          grid.get(key).push(si);
+        }
+      }
+    });
+
+    var tested = new Set();
+    grid.forEach(function (idxs) {
+      for (var i = 0; i < idxs.length; i++) {
+        for (var j = i + 1; j < idxs.length; j++) {
+          var a = idxs[i], b = idxs[j];
+          var key = a < b ? a * 1000003 + b : b * 1000003 + a;
+          if (tested.has(key)) continue;
+          tested.add(key);
+          segCrossParams(segments[a], segments[b], params[a], params[b]);
+        }
+      }
+    });
+
+    // split each segment at its parameters, keep sub-segments inside rect
+    segments.forEach(function (s, si) {
+      var ts = params[si].slice().sort(function (a, b) { return a - b; });
+      var uniq = [0];
+      for (var k = 0; k < ts.length; k++) {
+        if (ts[k] > 0 && ts[k] < 1 &&
+            ts[k] - uniq[uniq.length - 1] > TOL_T) uniq.push(ts[k]);
+      }
+      uniq.push(1);
+      for (k = 0; k + 1 < uniq.length; k++) {
+        var t0 = uniq[k], t1 = uniq[k + 1];
+        var ax = s.a.x + (s.b.x - s.a.x) * t0, ay = s.a.y + (s.b.y - s.a.y) * t0;
+        var bx = s.a.x + (s.b.x - s.a.x) * t1, by = s.a.y + (s.b.y - s.a.y) * t1;
+        var mx = (ax + bx) / 2, my = (ay + by) / 2;
+        if (mx < rect.minX - TOL_INSIDE || mx > rect.maxX + TOL_INSIDE ||
+            my < rect.minY - TOL_INSIDE || my > rect.maxY + TOL_INSIDE) continue;
+        var va = vertexId(ax, ay), vb = vertexId(bx, by);
+        if (va === vb) continue;
+        var ekey = va < vb ? va + ':' + vb : vb + ':' + va;
+        if (edgeKeys.has(ekey)) continue;
+        edgeKeys.add(ekey);
+        edges.push({ a: va, b: vb });
+      }
+    });
+
+    return { verts: verts, edges: edges, faces: buildFaces(verts, edges) };
   }
 
   /* ---------- polygon helpers ------------------------------ */
@@ -362,6 +491,7 @@ window.ZW = window.ZW || {};
     riverLengthLabel: riverLengthLabel,
     dedupeLines: dedupeLines,
     computeArrangement: computeArrangement,
+    computeSegmentArrangement: computeSegmentArrangement,
     polygonArea: polygonArea,
     polygonCentroid: polygonCentroid,
     pointInPolygon: pointInPolygon,

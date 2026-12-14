@@ -2,9 +2,10 @@
    ZELLIJ WORKSHOP — application
    ------------------------------------------------------------
    Modes
-     build    place starburst centres, set n and spacing
-     pick     click arrangement regions, join them into tiles
-     compose  stamp, move, rotate and reflect tile instances
+     design   one canvas for everything: starburst centres,
+              lines, rivers, tiles (pick, draw, stamp, move)
+     pick     click arrangement regions — bounded by starburst
+              lines, extra lines and tile edges — to make tiles
 
    State is plain data; the canvas is redrawn on demand. The
    workspace (system, centres, tiles, composition) is stored in
@@ -33,10 +34,10 @@ window.ZW = window.ZW || {};
     selection: new Set(),
     tiles: [],
     instances: [],
-    extras: [],              // compose-mode construction aids (starburst/line)
+    extras: [],              // construction lines (line extras cut the arrangement)
     rivers: [],              // closed 1-unit-wide loops between starburst centres
-    symmetry: null,          // compose stamping symmetry {x, y, kind:'C'|'D', b, rot}
-    mode: 'build',
+    symmetry: null,          // stamping symmetry {x, y, kind:'C'|'D', b, rot}
+    mode: 'design',
     opts: { grid: true, snap: true, construction: true, mating: true },
     view: R.createView()
   };
@@ -45,6 +46,7 @@ window.ZW = window.ZW || {};
     hoverFace: null,
     hoverCenter: null,
     dragCenter: null,
+    selectedCenter: null,     // index into state.centers (like dragCenter)
     rotDiv: 1,
     extraPetals: 0,
     selectedInstances: new Set(),
@@ -67,13 +69,14 @@ window.ZW = window.ZW || {};
     panStart: null,
     spaceDown: false,
     downPos: null,
+    addCenterGhost: null,     // snapped preview position of the add-centre tool
     dragInstance: null,       // { id, startX, startY, origins, vertex }
     dragExtra: null,
     centerSnap: null,         // vertex the dragged centre is snapped to
     centerSnapTargets: null,  // crossings of the other starbursts
     dragGrab: null,           // centre→grabbed-crossing offset while dragging
-    hoverCrossing: null,      // own-crossing under the cursor (build mode)
-    riverArmed: false,        // river pen active (compose mode)
+    hoverCrossing: null,      // own-crossing under the cursor (design mode)
+    riverArmed: false,        // river pen active
     river: null,              // { pts: [], cand } — river being drawn
     selectedRiver: null,
     spacingPick: null,        // { first, cursor } — measuring a from two centres
@@ -100,9 +103,10 @@ window.ZW = window.ZW || {};
     saveProject: $('save-project'), loadProject: $('load-project'),
     loadFile: $('load-file'), exportSvg: $('export-svg'),
     importTiles: $('import-tiles'), importTilesFile: $('import-tiles-file'),
-    addStarburst: $('add-starburst'), addLine: $('add-line'), drawTile: $('draw-tile'),
-    portExtras: $('port-extras'), addSymmetry: $('add-symmetry'),
-    drawRiver: $('draw-river'), presetRow: $('preset-row'), pickSpacing: $('pick-spacing')
+    addLine: $('add-line'), drawTile: $('draw-tile'), addSymmetry: $('add-symmetry'),
+    drawRiver: $('draw-river'), presetRow: $('preset-row'), pickSpacing: $('pick-spacing'),
+    modalBackdrop: $('modal-backdrop'), modalTitle: $('modal-title'),
+    modalBody: $('modal-body'), modalButtons: $('modal-buttons')
   };
 
   /* ---------------- arrangement ---------------------------- */
@@ -110,14 +114,20 @@ window.ZW = window.ZW || {};
   function rebuild() {
     state.selection.clear();
     ui.hoverFace = null;
-    if (!state.centers.length) {
+    pickDirty = true;
+    if (!state.centers.length && !state.extras.length) {
       state.verts = []; state.edges = []; state.faces = []; state.clipRect = null;
     } else {
       var lines = [];
       state.centers.forEach(function (c) {
         lines = lines.concat(geo.starburstLines(c.x, c.y, c.petals || state.n, c.rot));
       });
-      var bb = contentBBox(state.centers);
+      // line extras are first-class arrangement lines: they cut regions
+      // (pick mode) and contribute crossings exactly like starburst lines
+      state.extras.forEach(function (ex) {
+        if (ex.type === 'line') lines.push(lineExtraLine(ex));
+      });
+      var bb = contentBBox(state.centers.concat(state.extras));
       var margin = 2.4;
       state.clipRect = {
         minX: bb.minX - margin, minY: bb.minY - margin,
@@ -149,9 +159,103 @@ window.ZW = window.ZW || {};
     return bb;
   }
 
+  // Normal form of a line extra: p·n = c, direction rot·ζ.
+  function lineExtraLine(ex) {
+    var ang = ex.rot * Math.PI / state.n;
+    var nx = -Math.sin(ang), ny = Math.cos(ang);
+    return { nx: nx, ny: ny, c: ex.x * nx + ex.y * ny };
+  }
+
+  function onBorderEdge(a, b, r) {
+    return (Math.abs(a.x - r.minX) < 1e-6 && Math.abs(b.x - r.minX) < 1e-6) ||
+           (Math.abs(a.x - r.maxX) < 1e-6 && Math.abs(b.x - r.maxX) < 1e-6) ||
+           (Math.abs(a.y - r.minY) < 1e-6 && Math.abs(b.y - r.minY) < 1e-6) ||
+           (Math.abs(a.y - r.maxY) < 1e-6 && Math.abs(b.y - r.maxY) < 1e-6);
+  }
+
+  /* ---------------- pick arrangement -------------------------
+     Pick regions come from the SEGMENT arrangement: the skeleton
+     (starburst + line-extra edges) plus every placed tile's edges
+     (outers and holes), so areas bounded by lines or tiles are
+     pickable too. Computed lazily and cached; any change to the
+     skeleton or the composition dirties it. */
+
+  var pickArr = null;
+  var pickDirty = true;
+
+  function invalidatePick() { pickDirty = true; }
+
+  function getPickArrangement() {
+    if (pickArr && !pickDirty) return pickArr;
+    pickDirty = false;
+    ui.hoverFace = null;
+    if (!state.clipRect) {
+      pickArr = { verts: [], edges: [], faces: [] };
+    } else {
+      var eps = 1e-9, margin = 2.4;
+      var instBB = null;
+      state.instances.forEach(function (inst) {
+        var tile = R.tileById(state, inst.tileId);
+        if (!tile) return;
+        var oc = tile.outerCount || 1;
+        for (var li = 0; li < oc; li++) {
+          var bb = geo.polygonBBox(T.transformLoop(tile.loops[li], inst, state.n));
+          instBB = instBB ? {
+            minX: Math.min(instBB.minX, bb.minX), minY: Math.min(instBB.minY, bb.minY),
+            maxX: Math.max(instBB.maxX, bb.maxX), maxY: Math.max(instBB.maxY, bb.maxY)
+          } : bb;
+        }
+      });
+      var rect = state.clipRect, extended = false;
+      if (instBB && (instBB.minX < rect.minX - eps || instBB.minY < rect.minY - eps ||
+                     instBB.maxX > rect.maxX + eps || instBB.maxY > rect.maxY + eps)) {
+        rect = {
+          minX: Math.min(state.clipRect.minX, instBB.minX - margin),
+          minY: Math.min(state.clipRect.minY, instBB.minY - margin),
+          maxX: Math.max(state.clipRect.maxX, instBB.maxX + margin),
+          maxY: Math.max(state.clipRect.maxY, instBB.maxY + margin)
+        };
+        extended = true;
+      }
+      var segs = [];
+      state.edges.forEach(function (e) {
+        var a = state.verts[e.a], b = state.verts[e.b];
+        // when the rect grew past the clip rect, its border is an artifact —
+        // drop it (arrangement lines simply dangle there) and close the
+        // outer faces on the new rect's border instead
+        if (extended && onBorderEdge(a, b, state.clipRect)) return;
+        segs.push({ a: a, b: b });
+      });
+      state.instances.forEach(function (inst) {
+        var tile = R.tileById(state, inst.tileId);
+        if (!tile) return;
+        tile.loops.forEach(function (loop) {
+          var wl = T.transformLoop(loop, inst, state.n);
+          for (var i = 0; i < wl.length; i++) {
+            segs.push({ a: wl[i], b: wl[(i + 1) % wl.length] });
+          }
+        });
+      });
+      if (extended) {
+        segs.push({ a: { x: rect.minX, y: rect.minY }, b: { x: rect.maxX, y: rect.minY } });
+        segs.push({ a: { x: rect.maxX, y: rect.minY }, b: { x: rect.maxX, y: rect.maxY } });
+        segs.push({ a: { x: rect.maxX, y: rect.maxY }, b: { x: rect.minX, y: rect.maxY } });
+        segs.push({ a: { x: rect.minX, y: rect.maxY }, b: { x: rect.minX, y: rect.minY } });
+      }
+      pickArr = geo.computeSegmentArrangement(segs, rect);
+    }
+    if (state.selection.size) {
+      state.selection.clear();
+      updateSelectionUI();
+    }
+    return pickArr;
+  }
+
   // Snap targets for dragging a starburst centre: the crossings of all
   // *other* starbursts' lines (computed once at drag start, so the
-  // targets don't shift under the cursor), plus the other centres.
+  // targets don't shift under the cursor), plus the other centres and
+  // every crossing of those lines with tile edges and extra lines —
+  // i.e. all intersections the construction can snap onto.
   function buildCenterSnapTargets(exclude) {
     var targets = [];
     var lines = [];
@@ -170,7 +274,34 @@ window.ZW = window.ZW || {};
         if (p) targets.push(p);
       }
     }
+    // The other starbursts' lines × tile edges and extra-line segments:
+    // line×segment tests are cheap (line count is small), so this stays
+    // flat even with thousands of placed tiles.
+    var segs = [];
+    state.instances.forEach(function (inst) {
+      var tile = R.tileById(state, inst.tileId);
+      if (tile) segs = segs.concat(instanceEdgesWorld(tile, inst));
+    });
+    state.extras.forEach(function (ex) {
+      if (ex.type === 'line') segs = segs.concat(extraSegments(ex));
+    });
+    lines.forEach(function (L) {
+      segs.forEach(function (s) {
+        var p = lineSegIntersect(L, s);
+        if (p) targets.push(p);
+      });
+    });
     return targets;
+  }
+
+  // Intersection of the infinite line L = {nx, ny, c} with segment s.
+  function lineSegIntersect(L, s) {
+    var dx = s.b.x - s.a.x, dy = s.b.y - s.a.y;
+    var den = L.nx * dx + L.ny * dy;
+    if (Math.abs(den) < 1e-12) return null;
+    var t = (L.c - L.nx * s.a.x - L.ny * s.a.y) / den;
+    if (t < -1e-9 || t > 1 + 1e-9) return null;
+    return { x: s.a.x + t * dx, y: s.a.y + t * dy };
   }
 
   /* ---------------- rivers ---------------------------------- */
@@ -216,9 +347,11 @@ window.ZW = window.ZW || {};
     return cand;
   }
 
-  // Starting point of a river: snap to a centre or skeleton crossing.
+  // Starting point of a river: snap to a centre, crossing, tile vertex,
+  // tile centre or any intersection of the construction lines.
   function riverStartSnap(w) {
-    var vd = vertexSnapDelta([w], collectTargetVertices(null));
+    var targets = collectTargetVertices(null).concat(crossingTargetsNear([w]));
+    var vd = vertexSnapDelta([w], targets);
     return vd ? { x: w.x + vd.dx, y: w.y + vd.dy } : { x: w.x, y: w.y };
   }
 
@@ -298,10 +431,8 @@ window.ZW = window.ZW || {};
       ui.ghostExtra = null;
       ui.drawing = null;
       el.drawTile.setAttribute('aria-pressed', 'false');
-      el.addStarburst.setAttribute('aria-pressed', 'false');
       el.addLine.setAttribute('aria-pressed', 'false');
       refreshTileList();
-      if (state.mode !== 'compose') setMode('compose');
     }
     updateSelInstUI();
     updateHint();
@@ -364,6 +495,7 @@ window.ZW = window.ZW || {};
       name = 'rhombus-' + k;
     }
     state.preset = name;
+    ui.selectedCenter = null;      // the list was replaced wholesale
     rebuild();
     refreshCentersList();
     saveSoon();
@@ -394,23 +526,48 @@ window.ZW = window.ZW || {};
     state.preset = null;
   }
 
+  // Project files from before the mode merge may carry starburst extras;
+  // under the merged design mode a placed starburst IS a build centre,
+  // so convert them on load (line extras stay — they are arrangement
+  // lines now, but remain extras as entities).
+  function convertLegacyExtras() {
+    var kept = [];
+    state.extras.forEach(function (ex) {
+      if (ex.type === 'starburst') {
+        var c = { x: ex.x, y: ex.y };
+        var r = normCenterRot(ex.rot || 0);
+        if (r) c.rot = r;
+        if (ex.petals && ex.petals !== state.n) c.petals = ex.petals;
+        state.centers.push(c);
+      } else {
+        kept.push(ex);
+      }
+    });
+    state.extras = kept;
+  }
+
   /* ---------------- mode ------------------------------------ */
 
   function setMode(mode) {
+    if (state.mode === mode) return;
     state.mode = mode;
     document.querySelectorAll('.mode').forEach(function (b) {
       b.classList.toggle('is-active', b.dataset.mode === mode);
     });
     ui.hoverFace = null;
     ui.hoverCrossing = null;
-    if (mode !== 'compose') { ui.ghost = null; }
+    ui.ghost = null;
+    ui.addCenterGhost = null;
+    if (mode === 'pick') invalidatePick();
     updateHint();
     requestDraw();
   }
 
   function updateHint(extra) {
     var base;
-    if (state.mode === 'build') {
+    if (state.mode === 'pick') {
+      base = 'Click a region to select it — regions are bounded by starburst lines, extra lines and tile edges · click again to deselect';
+    } else {
       base = ui.riverArmed
         ? (ui.river && ui.river.pts.length
             ? 'Click the next river vertex — legs run exactly one spacing long · click the first point to close · Esc cancels'
@@ -420,26 +577,16 @@ window.ZW = window.ZW || {};
               ? 'Click the second centre — a becomes the distance between them · Esc cancels'
               : 'Click the first of two centres — a becomes their distance (construct it first, e.g. half a rhombus) · Esc cancels')
           : ui.addCenterArmed
-            ? 'Click anywhere to drop a starburst centre · drag to pan'
-            : 'Drag a centre or grab it by a line crossing — snaps to other crossings · hover a centre and press R to twist it ' + rotStepLabel() + ' · drag empty space to pan · scroll to zoom';
-    } else if (state.mode === 'pick') {
-      base = 'Click a region to select it · click again to deselect';
-    } else {
-      base = ui.riverArmed
-        ? (ui.river && ui.river.pts.length
-            ? 'Click the next river vertex — legs run exactly one spacing long · click the first point to close · Esc cancels'
-            : 'Click a centre or crossing to start a river loop · legs run exactly one spacing long · Esc or re-click Draw river to finish')
-        : ui.drawing
-          ? 'Click tile vertices or line crossings — click the first point again or press Enter to finish · Esc cancels'
-          : ui.symArmed
-            ? 'Click to place the symmetry centre — stamps then repeat by C_b rotations (F on the selected centre adds reflections, R aligns, b in the petals box) · Esc or re-click the button to finish'
-            : ui.armedExtra === 'starburst'
-            ? 'Click to drop a starburst — it snaps to vertices, crossings and lines · select one and press R to twist it ' + rotStepLabel() + ' · Esc or re-click the button to finish'
-            : ui.armedExtra === 'line'
-              ? 'Click to drop a line — R rotates it first (ghost shows the angle), select a placed line and press R to rotate, F to flip · Esc or re-click the button to finish'
-              : ui.armedTileId
-                ? 'Click to stamp · hover an edge to mate it · R rotates ' + rotStepLabel() + ' · F reflect · Esc or re-click the tile to finish'
-                : 'Pick a tile from the library · drag a tile’s middle to snap it, drag a vertex to pin just that point · shift-click or drag empty space for a group';
+            ? 'Click to drop a starburst centre — it snaps to every intersection, vertex and centre · Esc or re-click the button to finish'
+            : ui.drawing
+              ? 'Click tile vertices or line crossings — click the first point again or press Enter to finish · Esc cancels'
+              : ui.symArmed
+                ? 'Click to place the symmetry centre — stamps then repeat by C_b rotations (F on the selected centre adds reflections, R aligns, b in the petals box) · Esc or re-click the button to finish'
+                : ui.armedExtra === 'line'
+                  ? 'Click to drop a line — it cuts the arrangement like a starburst line · R rotates it first (ghost shows the angle), select a placed line and press R to rotate, F to flip · Esc or re-click the button to finish'
+                  : ui.armedTileId
+                    ? 'Click to stamp · hover an edge to mate it · R rotates ' + rotStepLabel() + ' · F reflect · Esc or re-click the tile to finish'
+                    : 'Pick a library tile to stamp it · drag centres, crossings, tiles and lines to move them (they snap to every intersection) · click a centre to select it — R/F twist it, petals box sets b, Del removes it · drag empty space for a group · Space/middle-drag pans · scroll zooms';
     }
     el.hint.textContent = extra || base;
     if (extra) {
@@ -451,10 +598,14 @@ window.ZW = window.ZW || {};
   /* ---------------- picking --------------------------------- */
 
   function faceAt(p) {
-    // prefilter by bbox, then exact test; last (topmost) match wins
+    // prefilter by bbox, then exact test; last (topmost) match wins.
+    // In pick mode the faces are the segment-arrangement regions
+    // (skeleton + line extras + tile edges).
+    if (state.mode !== 'pick') return null;
+    var faces = getPickArrangement().faces;
     var found = null;
-    for (var i = 0; i < state.faces.length; i++) {
-      var f = state.faces[i];
+    for (var i = 0; i < faces.length; i++) {
+      var f = faces[i];
       if (!f._bb) f._bb = geo.polygonBBox(f.pts);
       var bb = f._bb;
       if (p.x < bb.minX || p.x > bb.maxX || p.y < bb.minY || p.y > bb.maxY) continue;
@@ -505,7 +656,8 @@ window.ZW = window.ZW || {};
 
   function createTileFromSelection() {
     if (!state.selection.size) return;
-    var tile = T.createTile(state.faces, state.selection, state.verts);
+    var pa = getPickArrangement();
+    var tile = T.createTile(pa.faces, state.selection, pa.verts, state.centers);
     if (!tile) { updateHint('Selection has no closed outline'); return; }
     var match = T.findShapeMatch(state.tiles, tile.loops, shapeCloseEps());
     state.selection.clear();
@@ -641,6 +793,7 @@ window.ZW = window.ZW || {};
       if (findInstance(iid)) pruned.add(iid);
     });
     ui.selectedInstances = pruned;
+    invalidatePick();
     updateSelInstUI();
     refreshTileList();
     requestDraw();
@@ -665,15 +818,13 @@ window.ZW = window.ZW || {};
     el.addSymmetry.setAttribute('aria-pressed', 'false');
     ui.drawing = null;
     el.drawTile.setAttribute('aria-pressed', 'false');
-    el.addStarburst.setAttribute('aria-pressed', 'false');
     el.addLine.setAttribute('aria-pressed', 'false');
-    if (state.mode !== 'compose') setMode('compose');
     refreshTileList();
     updateHint();
     requestDraw();
   }
 
-  /* ---------------- compose --------------------------------- */
+  /* ---------------- stamping & instances --------------------- */
 
   var nextInstance = 1;
 
@@ -699,6 +850,7 @@ window.ZW = window.ZW || {};
     if (copies.length > 1) {
       updateHint(copies.length + ' tiles stamped (' + symLabel() + ' symmetry)');
     }
+    invalidatePick();
     saveSoon();
     requestDraw();
   }
@@ -709,6 +861,21 @@ window.ZW = window.ZW || {};
   function normCenterRot(r) {
     r = ((r % 1) + 1) % 1;
     return (r < 1e-9 || r > 1 - 1e-9) ? 0 : r;
+  }
+
+  function centerTag(i) {
+    return 'SB-' + (i + 1 < 10 ? '0' : '') + (i + 1);
+  }
+
+  // Mirror a starburst over the x-axis: the line set (period π) maps
+  // to itself with rot negated.
+  function flipCenter(i) {
+    var c = state.centers[i];
+    if (!c) return;
+    c.rot = normCenterRot(-(c.rot || 0));
+    rebuild();
+    refreshCentersList();
+    saveSoon();
   }
 
   // Degrees display for a ζ rotation: enough decimals to read back
@@ -727,7 +894,7 @@ window.ZW = window.ZW || {};
   function announceCenterRot(i) {
     var c = state.centers[i];
     var frac = zetaFracLabel(c.rot || 0);
-    updateHint('SB-' + (i + 1 < 10 ? '0' : '') + (i + 1) + ' rotated to ' +
+    updateHint(centerTag(i) + ' rotated to ' +
       rotDegLabel(c.rot || 0) + '°' + (frac ? ' = ' + frac : ''));
   }
 
@@ -803,27 +970,34 @@ window.ZW = window.ZW || {};
     return (typeof v === 'number' && isFinite(v) && v >= 2) ? Math.round(v) : state.n;
   }
 
+  // Petal count: blank box = n-fold. Sets the petal count of newly
+  // dropped starburst centres (Add centers), of the selected starburst
+  // centre, and of the symmetry centre when that is selected.
   function updatePetalsUI() {
-    var ex = ui.selectedExtra ? findExtra(ui.selectedExtra) : null;
-    var selStar = ex && ex.type === 'starburst';
     var selSym = ui.symSelected && state.symmetry;
+    var selC = !selSym && ui.selectedCenter != null
+      ? state.centers[ui.selectedCenter] : null;
     if (document.activeElement !== el.petals) {
       el.petals.value = selSym
         ? String(state.symmetry.b)
-        : selStar
-          ? String(ex.petals || state.n)
+        : selC
+          ? String(selC.petals || state.n)
           : (ui.extraPetals ? String(ui.extraPetals) : '');
     }
     el.petalsEcho.textContent = selSym
       ? 'symmetry: b=' + state.symmetry.b
-      : selStar
-        ? 'selected: b=' + (ex.petals || state.n)
-        : 'new: b=' + pendingPetals();
+      : selC
+        ? centerTag(ui.selectedCenter) + ': b=' + (selC.petals || state.n)
+        : 'new centres: b=' + pendingPetals();
   }
 
   function rotateArmedOrSelected(dir) {
     var step = dir * rotStep();
-    if (state.mode === 'build' && ui.hoverCenter != null) {
+    var toolFree = state.mode === 'design' && !ui.armedTileId && !ui.armedExtra &&
+      !ui.drawing && !ui.symArmed && !ui.riverArmed && !ui.spacingPick && !ui.addCenterArmed;
+    if (toolFree && ui.selectedCenter != null && state.centers[ui.selectedCenter]) {
+      rotateCenter(ui.selectedCenter, step);
+    } else if (toolFree && ui.hoverCenter != null) {
       rotateCenter(ui.hoverCenter, step);
     } else if (ui.armedTileId && ui.ghost) {
       ui.armedRot += step;
@@ -838,7 +1012,10 @@ window.ZW = window.ZW || {};
       updateSelInstUI();
     } else if (ui.selectedExtra) {
       var ex = findExtra(ui.selectedExtra);
-      if (ex) ex.rot = ex.type === 'line' ? ex.rot + step : normCenterRot(ex.rot + step);
+      if (ex) {
+        ex.rot = ex.type === 'line' ? ex.rot + step : normCenterRot(ex.rot + step);
+        rebuild();          // a rotated line re-cuts the arrangement
+      }
     } else if (ui.selectedInstances.size) {
       rotateSelection(step);
     } else return;
@@ -847,14 +1024,12 @@ window.ZW = window.ZW || {};
   }
 
   function reflectArmedOrSelected() {
-    if (state.mode === 'build' && ui.hoverCenter != null) {
-      var hc = state.centers[ui.hoverCenter];
-      if (hc) {
-        hc.rot = normCenterRot(-(hc.rot || 0));
-        rebuild();
-        refreshCentersList();
-        saveSoon();
-      }
+    var toolFree = state.mode === 'design' && !ui.armedTileId && !ui.armedExtra &&
+      !ui.drawing && !ui.symArmed && !ui.riverArmed && !ui.spacingPick && !ui.addCenterArmed;
+    if (toolFree && ui.selectedCenter != null && state.centers[ui.selectedCenter]) {
+      flipCenter(ui.selectedCenter);
+    } else if (toolFree && ui.hoverCenter != null) {
+      flipCenter(ui.hoverCenter);
     } else if (ui.armedTileId && ui.ghost) {
       // mirror the ghost over the horizontal axis, like the group flip
       ui.armedReflect = !ui.armedReflect;
@@ -896,7 +1071,7 @@ window.ZW = window.ZW || {};
     return null;
   }
 
-  /* ---------------- compose extras & tile drawing ------------ */
+  /* ---------------- extras & tile drawing -------------------- */
 
   var nextExtra = 1;
 
@@ -918,9 +1093,7 @@ window.ZW = window.ZW || {};
       el.addSymmetry.setAttribute('aria-pressed', 'false');
       el.drawTile.setAttribute('aria-pressed', 'false');
       refreshTileList();
-      if (state.mode !== 'compose') setMode('compose');
     }
-    el.addStarburst.setAttribute('aria-pressed', String(ui.armedExtra === 'starburst'));
     el.addLine.setAttribute('aria-pressed', String(ui.armedExtra === 'line'));
     updateHint();
     requestDraw();
@@ -937,10 +1110,8 @@ window.ZW = window.ZW || {};
       ui.ghostExtra = null;
       ui.drawing = null;
       el.drawTile.setAttribute('aria-pressed', 'false');
-      el.addStarburst.setAttribute('aria-pressed', 'false');
       el.addLine.setAttribute('aria-pressed', 'false');
       refreshTileList();
-      if (state.mode !== 'compose') setMode('compose');
     }
     el.addSymmetry.setAttribute('aria-pressed', String(ui.symArmed));
     updateHint();
@@ -970,7 +1141,7 @@ window.ZW = window.ZW || {};
       ' · R aligns · F toggles C/D · b in the petals box · Del removes');
   }
 
-  // Hit-test the symmetry marker (compose mode).
+  // Hit-test the symmetry marker (design mode).
   function symAt(w) {
     var s = state.symmetry;
     if (!s) return false;
@@ -986,46 +1157,10 @@ window.ZW = window.ZW || {};
     };
     if (g.type === 'starburst' && g.petals && g.petals !== state.n) rec.petals = g.petals;
     state.extras.push(rec);
-    saveSoon();
-    requestDraw();
-  }
-
-  // Turn every starburst extra into a real build-mode centre, so its
-  // lines cut the arrangement and its regions become pickable tiles.
-  // Line extras stay — build mode has no line entity; they remain
-  // visible construction aids in every mode.
-  function portExtrasToBuild() {
-    var moved = 0;
-    var remaining = [];
-    state.extras.forEach(function (ex) {
-      if (ex.type === 'starburst') {
-        var c = { x: ex.x, y: ex.y };
-        var r = normCenterRot(ex.rot || 0);
-        if (r) c.rot = r;
-        if (ex.petals && ex.petals !== state.n) c.petals = ex.petals;
-        state.centers.push(c);
-        moved++;
-      } else {
-        remaining.push(ex);
-      }
-    });
-    var kept = remaining.length;
-    if (!moved) {
-      updateHint(kept
-        ? 'Only lines among the extras — they stay construction aids, nothing to port'
-        : 'No construction extras to port');
-      return;
-    }
-    state.extras = remaining;
-    if (ui.selectedExtra && !findExtra(ui.selectedExtra)) ui.selectedExtra = null;
-    rebuild();
-    refreshCentersList();
+    rebuild();            // a dropped line becomes an arrangement line
     updateSelInstUI();
     saveSoon();
-    updateHint(moved +
-      (moved === 1 ? ' starburst is now a build centre' : ' starbursts are now build centres') +
-      ' — their lines cut the arrangement (see pick mode)' +
-      (kept ? ' · ' + kept + (kept === 1 ? ' line stays' : ' lines stay') + ' as extras' : ''));
+    requestDraw();
   }
 
   // Hit-test a construction aid: starbursts at their centre anchor,
@@ -1068,7 +1203,7 @@ window.ZW = window.ZW || {};
       if (Math.hypot(s0.x - sc.x, s0.y - sc.y) <= 10) return { x: pts[0].x, y: pts[0].y };
     }
     if (state.opts.snap) {
-      var targets = collectTargetVertices(null).concat(crossingTargetsNear(w));
+      var targets = collectTargetVertices(null).concat(crossingTargetsNear([w]));
       var vd = vertexSnapDelta([w], targets);
       if (vd) return { x: w.x + vd.dx, y: w.y + vd.dy };
       var ld = lineSnapDelta([w], collectTargetLines(null));
@@ -1102,7 +1237,7 @@ window.ZW = window.ZW || {};
     el.drawTile.setAttribute('aria-pressed', 'false');
     var msg = null;
     if (pts.length >= 3) {
-      var tile = T.tileFromPoints(pts);
+      var tile = T.tileFromPoints(pts, state.centers);
       if (tile) {
         var match = T.findShapeMatch(state.tiles, tile.loops, shapeCloseEps());
         if (match.exact) {
@@ -1153,11 +1288,9 @@ window.ZW = window.ZW || {};
       ui.ghostExtra = null;
       ui.symArmed = false;
       el.addSymmetry.setAttribute('aria-pressed', 'false');
-      el.addStarburst.setAttribute('aria-pressed', 'false');
       el.addLine.setAttribute('aria-pressed', 'false');
       el.drawTile.setAttribute('aria-pressed', 'true');
       refreshTileList();
-      if (state.mode !== 'compose') setMode('compose');
     }
     updateHint();
     requestDraw();
@@ -1170,10 +1303,16 @@ window.ZW = window.ZW || {};
   }
 
   function deleteSelected() {
-    var did = false;
+    var did = false, removedCenter = false;
     if (ui.symSelected && state.symmetry) {
       state.symmetry = null;
       ui.symSelected = false;
+      did = true;
+    }
+    if (ui.selectedCenter != null) {
+      state.centers.splice(ui.selectedCenter, 1);
+      ui.selectedCenter = null;
+      removedCenter = true;
       did = true;
     }
     if (ui.selectedInstances.size) {
@@ -1194,14 +1333,27 @@ window.ZW = window.ZW || {};
       did = true;
     }
     if (!did) return;
+    rebuild();          // a deleted line extra stops cutting the arrangement
+    if (removedCenter) { touchCustom(); refreshCentersList(); }
     updateSelInstUI();
     requestDraw();
     saveSoon();
   }
 
+  // Toggle the is-selected class on the centres-list rows to match
+  // ui.selectedCenter (refreshCentersList sets it at build time; this
+  // keeps rows in sync when the selection changes without a rebuild).
+  function syncCenterRows() {
+    var rows = el.centersList.children;
+    for (var i = 0; i < rows.length; i++) {
+      rows[i].classList.toggle('is-selected', ui.selectedCenter === i);
+    }
+  }
+
   function updateSelInstUI() {
     var k = ui.selectedInstances.size;
     updatePetalsUI();
+    syncCenterRows();
     if (ui.symSelected && state.symmetry) {
       el.selInst.textContent = 'SYMMETRY ' + symLabel() +
         ' SELECTED · DRAG TO MOVE · R ALIGN · F C/D · B IN PETALS BOX · DEL REMOVES';
@@ -1219,6 +1371,12 @@ window.ZW = window.ZW || {};
         : 'NO SELECTION';
       el.deleteInstance.disabled = !ex;
       el.deleteInstance.textContent = 'Delete selected';
+    } else if (ui.selectedCenter != null && state.centers[ui.selectedCenter]) {
+      el.selInst.textContent = centerTag(ui.selectedCenter) +
+        ' SELECTED · DRAG TO MOVE · R ROTATE ' + rotStepLabel() + ' · F FLIP' +
+        ' · B IN PETALS BOX · DEL REMOVES';
+      el.deleteInstance.disabled = false;
+      el.deleteInstance.textContent = 'Delete selected centre';
     } else if (k === 1) {
       var id = ui.selectedInstances.values().next().value;
       var inst = findInstance(id);
@@ -1232,7 +1390,7 @@ window.ZW = window.ZW || {};
       el.deleteInstance.disabled = false;
       el.deleteInstance.textContent = 'Delete ' + k + ' tiles';
     } else {
-      el.selInst.textContent = 'NO SELECTION — CLICK A TILE · SHIFT-CLICK ADDS · DRAG EMPTY SPACE FOR A GROUP';
+      el.selInst.textContent = 'NO SELECTION — CLICK A TILE OR A STARBURST CENTRE · DRAG EMPTY SPACE FOR A GROUP';
       el.deleteInstance.disabled = true;
       el.deleteInstance.textContent = 'Delete selected tile';
     }
@@ -1365,6 +1523,7 @@ window.ZW = window.ZW || {};
     });
     ui.selectedInstances = sel;
     ui.selectedExtra = null;
+    invalidatePick();
     updateSelInstUI();
     requestDraw();
     saveSoon();
@@ -1419,14 +1578,21 @@ window.ZW = window.ZW || {};
   }
 
   // Crossings of target segments (tile edges, skeleton, extras) around
-  // point w — computed locally so the cost stays flat no matter how many
-  // tiles are placed. Any crossing within snap range of w lies on two
-  // segments that both pass within that range of w, so prefiltering the
-  // segments by distance loses nothing.
-  function crossingTargetsNear(w) {
+  // the given point(s) — computed locally so the cost stays flat no
+  // matter how many tiles are placed. Any crossing within snap range of
+  // a point lies on two segments that both pass within that range of
+  // it, so prefiltering the segments by distance loses nothing.
+  // This is what makes EVERY intersection snappable: lines × starbursts,
+  // lines × tile edges, starbursts × tile edges, tile edges × tile
+  // edges, in every snapping context (draw, stamp, drag, place).
+  function crossingTargetsNear(points, excludeSet, excludeExtra) {
+    if (!Array.isArray(points)) points = [points];
     var r = SNAP_DIST / state.view.scale;
-    var segs = collectTargetLines(null).filter(function (s) {
-      return geo.distToSegment(w, s.a, s.b) <= r;
+    var segs = collectTargetLines(excludeSet, excludeExtra).filter(function (s) {
+      for (var i = 0; i < points.length; i++) {
+        if (geo.distToSegment(points[i], s.a, s.b) <= r) return true;
+      }
+      return false;
     });
     var pts = [];
     for (var i = 0; i < segs.length; i++) {
@@ -1439,7 +1605,8 @@ window.ZW = window.ZW || {};
   }
 
   // Point snap targets: starburst centres, skeleton crossings, extra
-  // anchors, and outer vertices of placed tiles. excludeSet: Set of
+  // anchors, outer vertices of placed tiles, and the starburst centres
+  // a tile includes (they ride with the instance). excludeSet: Set of
   // instance ids to skip (e.g. the dragged selection).
   function collectTargetVertices(excludeSet, excludeExtra) {
     var targets = state.centers.slice();
@@ -1459,23 +1626,25 @@ window.ZW = window.ZW || {};
           targets.push(T.transformPoint(p, other, state.n));
         });
       }
+      if (ot.centers) {
+        ot.centers.forEach(function (p) {
+          targets.push(T.transformPoint(p, other, state.n));
+        });
+      }
     });
     return targets;
   }
 
   // The skeleton as segments (state.edges resolved to points, minus the
-  // clip-rect border) — the "underlying lines" compose mode snaps to.
+  // clip-rect border) — the "underlying lines" design mode snaps to.
+  // Line extras are part of the arrangement now, so their clipped edges
+  // are included here like any starburst line.
   function skeletonSegments() {
     if (!state.clipRect || !state.edges) return [];
     var r = state.clipRect, out = [];
     state.edges.forEach(function (e) {
       var a = state.verts[e.a], b = state.verts[e.b];
-      var onBorder =
-        (Math.abs(a.x - r.minX) < 1e-6 && Math.abs(b.x - r.minX) < 1e-6) ||
-        (Math.abs(a.x - r.maxX) < 1e-6 && Math.abs(b.x - r.maxX) < 1e-6) ||
-        (Math.abs(a.y - r.minY) < 1e-6 && Math.abs(b.y - r.minY) < 1e-6) ||
-        (Math.abs(a.y - r.maxY) < 1e-6 && Math.abs(b.y - r.maxY) < 1e-6);
-      if (!onBorder) out.push({ a: a, b: b });
+      if (!onBorderEdge(a, b, r)) out.push({ a: a, b: b });
     });
     return out;
   }
@@ -1599,11 +1768,15 @@ window.ZW = window.ZW || {};
     return best;
   }
 
-  // Snap for a single point (grabbed vertex, extra anchor, draw-tile click):
-  // point targets first, then the skeleton / lines.
+  // Snap for a single point (grabbed vertex, extra anchor, draw-tile
+  // click, symmetry centre, river start): point targets (vertices,
+  // centres, tile-included centres) and every intersection near the
+  // point first, then the skeleton / lines.
   function pointSnapDelta(p) {
     var exclExtra = ui.dragExtra ? ui.dragExtra.id : null;
-    return vertexSnapDelta([p], collectTargetVertices(ui.selectedInstances, exclExtra)) ||
+    var targets = collectTargetVertices(ui.selectedInstances, exclExtra)
+      .concat(crossingTargetsNear([p], ui.selectedInstances, exclExtra));
+    return vertexSnapDelta([p], targets) ||
            lineSnapDelta([p], collectTargetLines(ui.selectedInstances, exclExtra));
   }
 
@@ -1615,7 +1788,8 @@ window.ZW = window.ZW || {};
     var excl = ui.selectedInstances;
     if (grabPoint) return pointSnapDelta(grabPoint);
     var verts = instanceVertices(tile, inst);
-    var delta = vertexSnapDelta(verts, collectTargetVertices(excl));
+    var targets = collectTargetVertices(excl).concat(crossingTargetsNear(verts, excl));
+    var delta = vertexSnapDelta(verts, targets);
     if (!delta) delta = lineSnapDelta(verts, collectTargetLines(excl));
     if (!delta) {
       var targetEdges = [];
@@ -1682,47 +1856,26 @@ window.ZW = window.ZW || {};
     }
     if (ev.button !== 0) return;
 
-    if (state.mode === 'build') {
-      if (ui.riverArmed || ui.spacingPick) {
-        // clicks commit on pointerup
-      } else {
-        var ci = centerAt(p.sx, p.sy);
-        if (ci != null) {
-          ui.dragCenter = ci;
-          ui.dragGrab = { x: 0, y: 0 };
-          ui.centerSnapTargets = buildCenterSnapTargets(ci);
-        } else {
-          // grab a starburst by one of its own line crossings
-          var cg = crossingAt(p.sx, p.sy);
-          if (cg) {
-            var gc = state.centers[cg.index];
-            ui.dragCenter = cg.index;
-            ui.dragGrab = { x: cg.point.x - gc.x, y: cg.point.y - gc.y };
-            ui.centerSnapTargets = buildCenterSnapTargets(cg.index);
-          } else {
-            var rv = riverAt(w);
-            ui.selectedRiver = rv ? rv.id : null;
-            updateHint(rv ? 'River selected — Del removes it · Esc deselects' : undefined);
-            updateSelInstUI();
-            requestDraw();
-            ui.panning = true;
-            ui.panStart = { sx: p.sx, sy: p.sy, cx: state.view.cx, cy: state.view.cy };
-          }
-        }
-      }
-    } else if (state.mode === 'pick') {
+    if (state.mode === 'pick') {
       ui.panning = true;
       ui.panStart = { sx: p.sx, sy: p.sy, cx: state.view.cx, cy: state.view.cy };
-    } else if (state.mode === 'compose') {
-      if (ui.riverArmed) {
-        // river vertices commit on pointerup
+    } else {
+      if (ui.riverArmed || ui.spacingPick) {
+        // clicks commit on pointerup
       } else if (ui.armedTileId || ui.armedExtra || ui.symArmed) {
         // stamp / drop / place on pointerup if it was a click
       } else if (ui.drawing) {
         // add a vertex on pointerup if it was a click
+      } else if (ui.addCenterArmed) {
+        // centre drops on pointerup
       } else {
+        // free canvas — precise point targets first, then area grabs:
+        // symmetry marker, a starburst centre, a line crossing (grab a
+        // starburst by it), a tile, a line extra, a river band, then
+        // empty space starts a marquee
         if (symAt(w)) {
           ui.symSelected = true;
+          ui.selectedCenter = null;
           ui.selectedInstances = new Set();
           ui.selectedExtra = null;
           ui.dragSym = { startX: w.x, startY: w.y, ox: state.symmetry.x, oy: state.symmetry.y };
@@ -1731,56 +1884,86 @@ window.ZW = window.ZW || {};
           return;
         }
         ui.symSelected = false;
-        var inst = instanceAt(w);
-        if (inst) {
-          if (ev.shiftKey) {
-            // shift-click adds / removes from the group, no drag
-            if (ui.selectedInstances.has(inst.id)) ui.selectedInstances.delete(inst.id);
-            else ui.selectedInstances.add(inst.id);
-            ui.selectedExtra = null;
-            updateSelInstUI();
-            requestDraw();
-          } else {
-            if (!ui.selectedInstances.has(inst.id)) {
-              ui.selectedInstances = new Set([inst.id]);
-            }
-            ui.selectedExtra = null;
-            var tile0 = R.tileById(state, inst.tileId);
-            var gv = tile0 ? vertexOnInstance(tile0, inst, p.sx, p.sy) : null;
-            var origins = {};
-            eachSelectedInstance(function (o) { origins[o.id] = { x: o.x, y: o.y }; });
-            ui.dragInstance = {
-              id: inst.id, startX: w.x, startY: w.y,
-              origins: origins, vertex: gv
-            };
-            updateSelInstUI();
-            requestDraw();
-          }
+        // any other free-canvas click re-aims the selection (a centre hit
+        // below sets its own)
+        ui.selectedCenter = null;
+        var ci = centerAt(p.sx, p.sy);
+        if (ci != null) {
+          ui.selectedCenter = ci;
+          ui.selectedInstances = new Set();
+          ui.selectedExtra = null;
+          ui.selectedRiver = null;
+          ui.dragCenter = ci;
+          ui.dragGrab = { x: 0, y: 0 };
+          ui.centerSnapTargets = buildCenterSnapTargets(ci);
+          updateSelInstUI();
+          requestDraw();
         } else {
-          var ex0 = extraAt(w);
-          if (ex0) {
-            ui.selectedExtra = ex0.id;
-            if (!ev.shiftKey) ui.selectedInstances = new Set();
-            ui.dragExtra = { id: ex0.id, startX: w.x, startY: w.y, ox: ex0.x, oy: ex0.y };
+          var cg = crossingAt(p.sx, p.sy);
+          if (cg) {
+            var gc = state.centers[cg.index];
+            ui.selectedCenter = cg.index;
+            ui.selectedInstances = new Set();
+            ui.selectedExtra = null;
+            ui.selectedRiver = null;
+            ui.dragCenter = cg.index;
+            ui.dragGrab = { x: cg.point.x - gc.x, y: cg.point.y - gc.y };
+            ui.centerSnapTargets = buildCenterSnapTargets(cg.index);
             updateSelInstUI();
             requestDraw();
           } else {
-            var rvc = riverAt(w);          // a river band grabs the click before the marquee
-            if (rvc) {
-              ui.selectedRiver = rvc.id;
-              updateHint('River selected — Del removes it · Esc deselects');
-              updateSelInstUI();
-              requestDraw();
-            } else {
-              ui.selectedRiver = null;
-              // empty canvas: marquee select (pan is space-drag / middle-drag)
-              if (!ev.shiftKey) {
-                ui.selectedInstances = new Set();
+            var inst = instanceAt(w);
+            if (inst) {
+              if (ev.shiftKey) {
+                // shift-click adds / removes from the group, no drag
+                if (ui.selectedInstances.has(inst.id)) ui.selectedInstances.delete(inst.id);
+                else ui.selectedInstances.add(inst.id);
                 ui.selectedExtra = null;
+                updateSelInstUI();
+                requestDraw();
+              } else {
+                if (!ui.selectedInstances.has(inst.id)) {
+                  ui.selectedInstances = new Set([inst.id]);
+                }
+                ui.selectedExtra = null;
+                var tile0 = R.tileById(state, inst.tileId);
+                var gv = tile0 ? vertexOnInstance(tile0, inst, p.sx, p.sy) : null;
+                var origins = {};
+                eachSelectedInstance(function (o) { origins[o.id] = { x: o.x, y: o.y }; });
+                ui.dragInstance = {
+                  id: inst.id, startX: w.x, startY: w.y,
+                  origins: origins, vertex: gv
+                };
+                updateSelInstUI();
+                requestDraw();
               }
-              ui.marquee = { x0: p.sx, y0: p.sy, x1: p.sx, y1: p.sy, additive: ev.shiftKey };
-              updateSelInstUI();
-              requestDraw();
+            } else {
+              var ex0 = extraAt(w);
+              if (ex0) {
+                ui.selectedExtra = ex0.id;
+                if (!ev.shiftKey) ui.selectedInstances = new Set();
+                ui.dragExtra = { id: ex0.id, startX: w.x, startY: w.y, ox: ex0.x, oy: ex0.y };
+                updateSelInstUI();
+                requestDraw();
+              } else {
+                var rvc = riverAt(w);          // a river band grabs the click before the marquee
+                if (rvc) {
+                  ui.selectedRiver = rvc.id;
+                  updateHint('River selected — Del removes it · Esc deselects');
+                  updateSelInstUI();
+                  requestDraw();
+                } else {
+                  ui.selectedRiver = null;
+                  // empty canvas: marquee select (pan is space-drag / middle-drag)
+                  if (!ev.shiftKey) {
+                    ui.selectedInstances = new Set();
+                    ui.selectedExtra = null;
+                  }
+                  ui.marquee = { x0: p.sx, y0: p.sy, x1: p.sx, y1: p.sy, additive: ev.shiftKey };
+                  updateSelInstUI();
+                  requestDraw();
+                }
+              }
             }
           }
         }
@@ -1862,7 +2045,8 @@ window.ZW = window.ZW || {};
           var sd2 = pointSnapDelta({ x: exd.x, y: exd.y });
           if (sd2) { exd.x += sd2.dx; exd.y += sd2.dy; }
         }
-        requestDraw();
+        if (exd.type === 'line') rebuild();   // the line re-cuts the arrangement
+        else requestDraw();
       }
       return;
     }
@@ -1910,7 +2094,7 @@ window.ZW = window.ZW || {};
       requestDraw();
       return;
     }
-    if (state.mode === 'build' && ui.spacingPick) {
+    if (ui.spacingPick && state.mode === 'design') {
       var ciS = centerAt(p.sx, p.sy);
       ui.spacingPick.cursor = ciS != null
         ? { x: state.centers[ciS].x, y: state.centers[ciS].y } : w;
@@ -1918,7 +2102,26 @@ window.ZW = window.ZW || {};
       requestDraw();
       return;
     }
-    if (state.mode === 'build') {
+    if (state.mode === 'pick') {
+      var fi = faceAt(w);
+      if (fi !== ui.hoverFace) { ui.hoverFace = fi; requestDraw(); }
+      canvas.style.cursor = fi != null ? 'pointer' : 'crosshair';
+    } else {
+      if (ui.addCenterArmed) {
+        // live preview of the new centre at its snapped position
+        var gp2 = { x: w.x, y: w.y };
+        if (state.opts.snap) {
+          var ad = pointSnapDelta(gp2);
+          if (ad) { gp2.x += ad.dx; gp2.y += ad.dy; }
+        }
+        if (!ui.addCenterGhost ||
+            Math.hypot(ui.addCenterGhost.x - gp2.x, ui.addCenterGhost.y - gp2.y) > 1e-12) {
+          ui.addCenterGhost = gp2;
+          requestDraw();
+        }
+        canvas.style.cursor = 'copy';
+        return;
+      }
       var ci = centerAt(p.sx, p.sy);
       var cg = ci == null ? crossingAt(p.sx, p.sy) : null;
       var hc = cg ? cg.point : null;
@@ -1929,20 +2132,13 @@ window.ZW = window.ZW || {};
         ui.hoverCrossing = hc;
         requestDraw();
       }
-      canvas.style.cursor =
-        (ci != null || cg) ? 'move' : (ui.addCenterArmed ? 'copy' : 'crosshair');
-    } else if (state.mode === 'pick') {
-      var fi = faceAt(w);
-      if (fi !== ui.hoverFace) { ui.hoverFace = fi; requestDraw(); }
-      canvas.style.cursor = fi != null ? 'pointer' : 'crosshair';
-    } else {
       var hot = (!ui.armedTileId && !ui.armedExtra && !ui.drawing) &&
         (instanceAt(w) || extraAt(w));
       canvas.style.cursor =
         (ui.armedTileId || ui.armedExtra || ui.drawing) ? 'copy' :
-        hot ? 'move' : 'crosshair';
+        (ci != null || cg || hot) ? 'move' : 'crosshair';
     }
-    if (ui.armedTileId && state.mode === 'compose') {
+    if (ui.armedTileId && state.mode === 'design') {
       var ghost = {
         tileId: ui.armedTileId, x: w.x, y: w.y,
         rot: ui.armedRot, reflect: ui.armedReflect, mateEdge: null
@@ -1958,8 +2154,10 @@ window.ZW = window.ZW || {};
       } else if (state.opts.snap) {
         var gtile = R.tileById(state, ui.armedTileId);
         if (gtile) {
-          var gd = vertexSnapDelta(instanceVertices(gtile, ghost), collectTargetVertices(null));
-          if (!gd) gd = lineSnapDelta(instanceVertices(gtile, ghost), collectTargetLines(null));
+          var gv = instanceVertices(gtile, ghost);
+          var gtargets = collectTargetVertices(null).concat(crossingTargetsNear(gv, null));
+          var gd = vertexSnapDelta(gv, gtargets);
+          if (!gd) gd = lineSnapDelta(gv, collectTargetLines(null));
           if (gd) { ghost.x += gd.dx; ghost.y += gd.dy; }
         }
       }
@@ -1967,7 +2165,7 @@ window.ZW = window.ZW || {};
       ui.ghostCopies = symmetryCopies(ghost);
       requestDraw();
     }
-    if (ui.armedExtra && state.mode === 'compose') {
+    if (ui.armedExtra && state.mode === 'design') {
       var gp = { x: w.x, y: w.y };
       if (state.opts.snap) {
         var gsd = pointSnapDelta(gp);
@@ -1980,7 +2178,7 @@ window.ZW = window.ZW || {};
       ui.ghostExtra = null;
       requestDraw();
     }
-    if (ui.drawing && state.mode === 'compose') {
+    if (ui.drawing && state.mode === 'design') {
       ui.drawing.cursor = snapPointForDrawing(w);
       requestDraw();
     }
@@ -2042,23 +2240,23 @@ window.ZW = window.ZW || {};
     }
     if (!wasClick) return;
 
-    if (state.mode === 'build') {
-      if (ui.riverArmed) {
-        riverClick(w);
-      } else if (ui.spacingPick) {
-        spacingPickClick(p);
-      } else if (ui.addCenterArmed) {
-        state.centers.push({ x: Math.round(w.x * 1000) / 1000, y: Math.round(w.y * 1000) / 1000 });
+    if (state.mode === 'pick') {
+      var fi = faceAt(w);
+      if (fi != null) toggleFace(fi);
+    } else {
+      if (ui.riverArmed) riverClick(w);
+      else if (ui.spacingPick) spacingPickClick(p);
+      else if (ui.addCenterArmed) {
+        var at = ui.addCenterGhost || w;
+        var c = { x: Math.round(at.x * 1000) / 1000, y: Math.round(at.y * 1000) / 1000 };
+        var bp = pendingPetals();
+        if (bp !== state.n) c.petals = bp;
+        state.centers.push(c);
         touchCustom();
         rebuild();
         refreshCentersList();
         saveSoon();
       }
-    } else if (state.mode === 'pick') {
-      var fi = faceAt(w);
-      if (fi != null) toggleFace(fi);
-    } else if (state.mode === 'compose') {
-      if (ui.riverArmed) riverClick(w);
       else if (ui.drawing) drawingClick(p);
       else if (ui.symArmed) placeSymmetry(w);
       else if (ui.armedTileId) stampInstance(w.x, w.y);
@@ -2071,6 +2269,7 @@ window.ZW = window.ZW || {};
     ui.hoverCenter = null;
     ui.hoverCrossing = null;
     ui.ghost = null;
+    ui.addCenterGhost = null;
     el.readout.textContent = '—';
     requestDraw();
   });
@@ -2119,11 +2318,11 @@ window.ZW = window.ZW || {};
     var tag = (ev.target.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'textarea') return;
     if (ev.key === ' ') { ui.spaceDown = true; canvas.style.cursor = 'grab'; ev.preventDefault(); }
-    else if (ev.key === '1') setMode('build');
+    else if (ev.key === '1') setMode('design');
     else if (ev.key === '2') setMode('pick');
-    else if (ev.key === '3') setMode('compose');
     else if (ev.key === 'Escape') {
-      if (ui.drawing) {
+      if (!el.modalBackdrop.hidden) { hideModal(); }
+      else if (ui.drawing) {
         ui.drawing = null;
         el.drawTile.setAttribute('aria-pressed', 'false');
         updateHint();
@@ -2132,7 +2331,6 @@ window.ZW = window.ZW || {};
       else if (ui.armedExtra) {
         ui.armedExtra = null;
         ui.ghostExtra = null;
-        el.addStarburst.setAttribute('aria-pressed', 'false');
         el.addLine.setAttribute('aria-pressed', 'false');
         updateHint();
       }
@@ -2150,9 +2348,10 @@ window.ZW = window.ZW || {};
       }
       else if (ui.selectedRiver) { ui.selectedRiver = null; updateSelInstUI(); updateHint(); }
       else if (state.selection.size) { state.selection.clear(); updateSelectionUI(); }
-      else if (ui.selectedInstances.size || ui.selectedExtra) {
+      else if (ui.selectedInstances.size || ui.selectedExtra || ui.selectedCenter != null) {
         ui.selectedInstances = new Set();
         ui.selectedExtra = null;
+        ui.selectedCenter = null;
         updateSelInstUI();
       }
       requestDraw();
@@ -2179,19 +2378,110 @@ window.ZW = window.ZW || {};
     b.addEventListener('click', function () { setMode(b.dataset.mode); });
   });
 
+  /* ---------------- modal ------------------------------------ */
+
+  // Minimal in-app dialog. choices: [{label, primary, action}]; Esc or
+  // the backdrop closes it without firing anything.
+  function showModal(title, body, choices) {
+    el.modalTitle.textContent = title;
+    el.modalBody.textContent = body;
+    el.modalButtons.innerHTML = '';
+    choices.forEach(function (c) {
+      var b = document.createElement('button');
+      b.className = 'btn' + (c.primary ? ' primary' : '');
+      b.textContent = c.label;
+      b.addEventListener('click', function () {
+        hideModal();
+        c.action();
+      });
+      el.modalButtons.appendChild(b);
+    });
+    el.modalBackdrop.hidden = false;
+    var first = el.modalButtons.querySelector('.btn.primary') || el.modalButtons.firstChild;
+    if (first) first.focus();
+  }
+
+  function hideModal() {
+    el.modalBackdrop.hidden = true;
+    if (document.activeElement && document.activeElement.blur) {
+      document.activeElement.blur();
+    }
+    canvas.focus && canvas.focus();
+  }
+
+  el.modalBackdrop.addEventListener('pointerdown', function (ev) {
+    if (ev.target === el.modalBackdrop) hideModal();
+  });
+
+  /* ---------------- n ----------------------------------------- */
+
+  // Changing n re-angles everything. With content on the sheet, ask:
+  // clear it all and start fresh with this n (like restarting on a
+  // blank sheet — default arrangement and spacing), or keep the work
+  // and just change n.
   function setN(n) {
     n = Math.min(16, Math.max(2, n));
-    if (n === state.n) return;
+    if (n === state.n || el.modalBackdrop.hidden === false) return;
+    var hasContent = state.centers.length || state.extras.length ||
+      state.tiles.length || state.instances.length || state.rivers.length;
+    if (!hasContent) { applyN(n, false); return; }
+    showModal('Change to n = ' + n + '?',
+      'The angles become ' + trimDeg(180 / n) + '°. Start fresh with n = ' + n +
+      ' — clearing all centres, lines, tiles, the tile library and the composition — ' +
+      'or keep the current work and just change n?',
+      [
+        { label: 'Clear all · start fresh', primary: true, action: function () { applyN(n, true); } },
+        { label: 'Keep work · change n', action: function () { applyN(n, false); } }
+      ]);
+  }
+
+  function applyN(n, clear) {
     state.n = n;
     el.nVal.textContent = n;
     var deg = 180 / n;
     el.nInfo.textContent = 'N-FOLD · ANGLES AT ' + trimDeg(deg) + '° · ' + (2 * n) + ' DIRECTIONS';
     updateRotStepUI();
     updatePetalsUI();
-    rebuild();
+    if (clear) {
+      state.centers = [];
+      state.extras = [];
+      state.tiles = [];
+      state.instances = [];
+      state.rivers = [];
+      state.symmetry = null;
+      state.preset = null;
+      ui.symSelected = false;
+      ui.symArmed = false;
+      el.addSymmetry.setAttribute('aria-pressed', 'false');
+      ui.selectedInstances = new Set();
+      ui.selectedExtra = null;
+      ui.selectedCenter = null;
+      ui.selectedRiver = null;
+      ui.armedTileId = null;
+      ui.ghost = null;
+      ui.armedExtra = null;
+      ui.ghostExtra = null;
+      ui.drawing = null;
+      ui.river = null;
+      ui.riverArmed = false;
+      el.drawRiver.setAttribute('aria-pressed', 'false');
+      el.drawTile.setAttribute('aria-pressed', 'false');
+      el.addLine.setAttribute('aria-pressed', 'false');
+      state.spacing = geo.defaultSpacing(n);
+      el.spacing.value = state.spacing;
+      el.spacingNum.value = round5(state.spacing);
+      applyPreset('rhombus-1');     // the fresh-sheet default arrangement
+      refreshTileList();
+      updateSelInstUI();
+      updateHint('Fresh sheet at n=' + n + ' — default arrangement, default spacing');
+    } else {
+      rebuild();
+      updateHint('n=' + n + ' — the existing work is kept (tiles made for another n may not mate)');
+    }
     refreshPresets();
     refreshCentersList();
     saveSoon();
+    requestDraw();
   }
   $('n-down').addEventListener('click', function () { setN(state.n - 1); });
   $('n-up').addEventListener('click', function () { setN(state.n + 1); });
@@ -2216,14 +2506,15 @@ window.ZW = window.ZW || {};
 
   el.addCenter.addEventListener('click', function () {
     ui.addCenterArmed = !ui.addCenterArmed;
+    if (!ui.addCenterArmed) ui.addCenterGhost = null;
     el.addCenter.setAttribute('aria-pressed', String(ui.addCenterArmed));
     if (ui.addCenterArmed) {
       if (ui.riverArmed) armRiver();
       ui.spacingPick = null;
       el.pickSpacing.setAttribute('aria-pressed', 'false');
-      if (state.mode !== 'build') setMode('build');
     }
     updateHint();
+    requestDraw();
   });
 
   el.pickSpacing.addEventListener('click', function () {
@@ -2232,8 +2523,8 @@ window.ZW = window.ZW || {};
     if (ui.spacingPick) {
       if (ui.riverArmed) armRiver();
       ui.addCenterArmed = false;
+      ui.addCenterGhost = null;
       el.addCenter.setAttribute('aria-pressed', 'false');
-      if (state.mode !== 'build') setMode('build');
     }
     updateHint();
     requestDraw();
@@ -2243,6 +2534,7 @@ window.ZW = window.ZW || {};
 
   $('clear-centers').addEventListener('click', function () {
     state.centers = [];
+    ui.selectedCenter = null;
     touchCustom();
     rebuild();
     refreshCentersList();
@@ -2280,7 +2572,6 @@ window.ZW = window.ZW || {};
   });
   el.petals.addEventListener('change', function () {
     var v = parseInt(el.petals.value, 10);
-    var ex = ui.selectedExtra ? findExtra(ui.selectedExtra) : null;
     if (ui.symSelected && state.symmetry) {
       if (isFinite(v) && v >= 1) {
         state.symmetry.b = Math.min(64, v);
@@ -2288,16 +2579,21 @@ window.ZW = window.ZW || {};
         saveSoon();
         updateHint('Symmetry is now ' + symLabel());
       }
-    } else if (ex && ex.type === 'starburst') {
-      if (isFinite(v) && v >= 2) ex.petals = Math.min(64, v);
-      else delete ex.petals;
+    } else if (ui.selectedCenter != null && state.centers[ui.selectedCenter]) {
+      var c = state.centers[ui.selectedCenter];
+      if (isFinite(v) && v >= 2) c.petals = Math.min(64, v);
+      else delete c.petals;              // blank: follow the project n
+      touchCustom();
+      rebuild();
+      refreshCentersList();
       saveSoon();
-      updateHint('Starburst now has ' + (ex.petals || state.n) + ' petals');
+      updateHint(centerTag(ui.selectedCenter) + ' now has ' + (c.petals || state.n) +
+        ' petals' + (c.petals ? '' : ' (follows n=' + state.n + ')'));
     } else {
       ui.extraPetals = (isFinite(v) && v >= 2) ? Math.min(64, v) : 0;
       updateHint(ui.extraPetals
-        ? 'New starbursts will have ' + ui.extraPetals + ' petals'
-        : 'New starbursts follow the project n=' + state.n);
+        ? 'New starburst centres will have ' + ui.extraPetals + ' petals'
+        : 'New starburst centres follow the project n=' + state.n);
     }
     if (ui.ghostExtra && ui.ghostExtra.type === 'starburst') {
       ui.ghostExtra.petals = pendingPetals();
@@ -2315,6 +2611,7 @@ window.ZW = window.ZW || {};
     ui.selectedInstances = new Set();
     ui.selectedExtra = null;
     ui.selectedRiver = null;
+    rebuild();
     updateSelInstUI();
     requestDraw();
     saveSoon();
@@ -2322,9 +2619,7 @@ window.ZW = window.ZW || {};
 
   el.deleteInstance.addEventListener('click', deleteSelected);
 
-  el.addStarburst.addEventListener('click', function () { armExtra('starburst'); });
   el.addLine.addEventListener('click', function () { armExtra('line'); });
-  el.portExtras.addEventListener('click', portExtrasToBuild);
   el.addSymmetry.addEventListener('click', armSymmetry);
   el.drawTile.addEventListener('click', toggleDrawing);
 
@@ -2334,9 +2629,10 @@ window.ZW = window.ZW || {};
     el.centersList.innerHTML = '';
     state.centers.forEach(function (c, i) {
       var li = document.createElement('li');
+      if (ui.selectedCenter === i) li.classList.add('is-selected');
       var tag = document.createElement('span');
       tag.className = 'tag';
-      tag.textContent = 'SB-' + (i + 1 < 10 ? '0' : '') + (i + 1);
+      tag.textContent = centerTag(i);
       var coords = document.createElement('span');
       coords.className = 'coords';
       coords.textContent = '(' + fmt(c.x) + ', ' + fmt(c.y) + ')';
@@ -2351,7 +2647,8 @@ window.ZW = window.ZW || {};
       rot.value = rotDegLabel(normCenterRot(c.rot || 0));
       rot.title = 'Rotate this starburst: degrees (22.5 or a fraction like 90/7) ' +
         'or ζ units (0.5ζ, ζ/2) — one ζ step is ' + rotDegLabel(1) + '° at n=' +
-        state.n + ' and values wrap · hover the centre and press R / ⇧R to step by ' + rotStepLabel();
+        state.n + ' and values wrap · click the centre (or hover it) and press R / ⇧R to step by ' +
+        rotStepLabel() + ' · F mirrors it';
       rot.setAttribute('aria-label', 'Rotation of centre ' + tag.textContent);
       rot.addEventListener('change', function () {
         var p = parseRotInput(rot.value);
@@ -2366,27 +2663,48 @@ window.ZW = window.ZW || {};
       del.setAttribute('aria-label', 'Remove centre ' + tag.textContent);
       del.addEventListener('click', function () {
         state.centers.splice(i, 1);
+        if (ui.selectedCenter === i) ui.selectedCenter = null;
+        else if (ui.selectedCenter > i) ui.selectedCenter--;
         touchCustom();
         rebuild();
         refreshCentersList();
+        updateSelInstUI();
         saveSoon();
       });
       li.appendChild(tag); li.appendChild(coords);
       li.appendChild(rotWrap); li.appendChild(del);
+      // click the row (outside its input/buttons) to select the centre
+      li.addEventListener('click', function (ev) {
+        if (ev.target.closest && ev.target.closest('input,button')) return;
+        ui.selectedCenter = i;
+        ui.selectedInstances = new Set();
+        ui.selectedExtra = null;
+        ui.symSelected = false;
+        ui.selectedRiver = null;
+        refreshCentersList();
+        updateSelInstUI();
+        requestDraw();
+      });
       el.centersList.appendChild(li);
     });
   }
 
   function updateStats() {
-    el.stats.textContent = state.faces.length +
-      (state.faces.length === 1 ? ' REGION' : ' REGIONS') +
-      ' · ' + state.verts.length + ' VERTICES';
+    var faces = state.faces, verts = state.verts;
+    if (state.mode === 'pick') {
+      var pa = getPickArrangement();
+      faces = pa.faces;
+      verts = pa.verts;
+    }
+    el.stats.textContent = faces.length +
+      (faces.length === 1 ? ' REGION' : ' REGIONS') +
+      ' · ' + verts.length + ' VERTICES';
   }
 
   function fitView() {
     var bb = null;
     // prefer the full arrangement bounds (includes the starburst arms)
-    if (state.clipRect && state.mode !== 'compose') {
+    if (state.clipRect && state.mode === 'pick') {
       var r = state.clipRect;
       bb = { minX: r.minX, minY: r.minY, maxX: r.maxX, maxY: r.maxY };
     }
@@ -2444,7 +2762,9 @@ window.ZW = window.ZW || {};
         hoverCrossing: ui.hoverCrossing,
         ghost: ui.ghost,
         ghostCopies: ui.ghostCopies,
-        symSelected: ui.symSelected
+        symSelected: ui.symSelected,
+        addCenterGhost: ui.addCenterGhost,
+        pick: state.mode === 'pick' ? getPickArrangement() : null
       });
     });
   }
@@ -2507,6 +2827,8 @@ window.ZW = window.ZW || {};
     state.instances = Array.isArray(d.instances) ? d.instances : [];
     state.extras = Array.isArray(d.extras) ? d.extras : [];
     state.rivers = Array.isArray(d.rivers) ? d.rivers : [];
+    convertLegacyExtras();
+    invalidatePick();
     state.symmetry = (d.symmetry && isFinite(d.symmetry.x) && isFinite(d.symmetry.y) &&
       (d.symmetry.kind === 'C' || d.symmetry.kind === 'D') &&
       isFinite(d.symmetry.b) && d.symmetry.b >= 1)
@@ -2522,6 +2844,7 @@ window.ZW = window.ZW || {};
     state.selection.clear();
     ui.selectedInstances = new Set();
     ui.selectedExtra = null;
+    ui.selectedCenter = null;
     ui.armedTileId = null;
     ui.armedExtra = null;
     ui.ghost = null;
@@ -2592,12 +2915,19 @@ window.ZW = window.ZW || {};
       }
       loops.push(pts);
     }
+    var centers = [];
+    if (Array.isArray(raw.centers)) {
+      raw.centers.forEach(function (p) {
+        if (p && isFinite(p.x) && isFinite(p.y)) centers.push({ x: p.x, y: p.y });
+      });
+    }
     return {
       id: typeof raw.id === 'string' && raw.id ? raw.id : null,
       name: typeof raw.name === 'string' && raw.name ? raw.name : 'Tile',
       vertices: isFinite(raw.vertices) && raw.vertices >= 3 ?
         raw.vertices : loops[0].length,
       loops: loops,
+      centers: centers,
       outerCount: Math.min(loops.length, Math.max(1, raw.outerCount || 1)),
       color: typeof raw.color === 'string' ? raw.color : T.GLAZES[0]
     };
@@ -2782,6 +3112,8 @@ window.ZW = window.ZW || {};
       state.extras = Array.isArray(d.extras) ? d.extras : [];
       state.rivers = Array.isArray(d.rivers) ? d.rivers : [];
       if (d.opts) state.opts = Object.assign(state.opts, d.opts);
+      convertLegacyExtras();
+      invalidatePick();
       bumpCounters();
       return true;
     } catch (e) { return false; }

@@ -13,7 +13,6 @@ window.ZW = window.ZW || {};
   'use strict';
 
   var INK = 'rgba(23,23,23,0.85)';
-  var INK_FAINT = 'rgba(23,23,23,0.16)';
   var ACCENT = '#ff670d';
 
   function createView() {
@@ -52,17 +51,17 @@ window.ZW = window.ZW || {};
     if (state.opts.grid) drawGrid(ctx, view, w, h);
     drawClipRect(ctx, state, view, w, h);
 
-    if (state.opts.construction || state.mode !== 'compose') {
+    if (state.opts.construction || state.mode === 'pick') {
       drawLines(ctx, state, view, w, h);
     }
-    if (state.mode === 'pick') drawFaces(ctx, state, ui, view, w, h);
+    if (state.mode === 'pick' && ui.pick) drawFaces(ctx, ui.pick.faces, state.selection, ui, view, w, h);
     drawExtras(ctx, state, ui, view, w, h);
     drawSymmetry(ctx, state, ui, view, w, h);
-    if (state.mode === 'compose') drawInstances(ctx, state, ui, view, w, h);
+    if (state.mode === 'design') drawInstances(ctx, state, ui, view, w, h);
     drawRivers(ctx, state, ui, view, w, h);
-    if (state.mode === 'build' || ui.riverArmed) drawCenters(ctx, state, ui, view, w, h);
+    if (state.mode === 'design') drawCenters(ctx, state, ui, view, w, h);
     drawRiverPreview(ctx, state, ui, view, w, h);
-    if (state.mode === 'build') drawSpacingPick(ctx, ui, view, w, h);
+    if (state.mode === 'design') drawSpacingPick(ctx, ui, view, w, h);
     if (ui.ghost) drawGhost(ctx, state, ui, view, w, h);
     if (ui.drawing) drawDrawing(ctx, ui, view, w, h);
     if (ui.marquee) drawMarquee(ctx, ui);
@@ -91,7 +90,7 @@ window.ZW = window.ZW || {};
   }
 
   function drawClipRect(ctx, state, view, w, h) {
-    if (!state.clipRect || state.mode === 'compose') return;
+    if (!state.clipRect || state.mode !== 'pick') return;
     var r = state.clipRect;
     var a = worldToScreen(view, w, h, { x: r.minX, y: r.maxY });
     var b = worldToScreen(view, w, h, { x: r.maxX, y: r.minY });
@@ -105,8 +104,7 @@ window.ZW = window.ZW || {};
 
   function drawLines(ctx, state, view, w, h) {
     if (!state.edges || !state.verts) return;
-    var faint = state.mode === 'compose';
-    ctx.strokeStyle = faint ? INK_FAINT : INK;
+    ctx.strokeStyle = INK;
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (var i = 0; i < state.edges.length; i++) {
@@ -119,14 +117,14 @@ window.ZW = window.ZW || {};
     ctx.stroke();
   }
 
-  function drawFaces(ctx, state, ui, view, w, h) {
+  function drawFaces(ctx, faces, selection, ui, view, w, h) {
     // hover fill
-    if (ui.hoverFace != null && state.faces[ui.hoverFace]) {
-      fillPoly(ctx, state.faces[ui.hoverFace].pts, view, w, h, 'rgba(255,103,13,0.16)');
+    if (ui.hoverFace != null && faces[ui.hoverFace]) {
+      fillPoly(ctx, faces[ui.hoverFace].pts, view, w, h, 'rgba(255,103,13,0.16)');
     }
     // selected fills + outlines
-    state.selection.forEach(function (fi) {
-      var f = state.faces[fi];
+    selection.forEach(function (fi) {
+      var f = faces[fi];
       if (!f) return;
       fillPoly(ctx, f.pts, view, w, h, 'rgba(255,103,13,0.34)');
       strokePoly(ctx, f.pts, view, w, h, ACCENT, 1.5);
@@ -139,7 +137,21 @@ window.ZW = window.ZW || {};
     for (var i = 0; i < state.centers.length; i++) {
       var c = state.centers[i];
       var s = worldToScreen(view, w, h, c);
-      var hot = ui.hoverCenter === i || ui.dragCenter === i;
+      var sel = ui.selectedCenter === i;
+      var hot = sel || ui.hoverCenter === i || ui.dragCenter === i;
+      if (sel) {
+        // selection halo, same white-then-accent idiom as the tiles
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, 9, 0, Math.PI * 2);
+        ctx.strokeStyle = '#fcfcfc';
+        ctx.lineWidth = 4.5;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, 9, 0, Math.PI * 2);
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
       ctx.beginPath();
       ctx.arc(s.x, s.y, hot ? 5 : 3.5, 0, Math.PI * 2);
       ctx.fillStyle = hot ? ACCENT : 'rgba(255,103,13,0.85)';
@@ -169,6 +181,19 @@ window.ZW = window.ZW || {};
       ctx.strokeStyle = ACCENT;
       ctx.lineWidth = 2;
       ctx.stroke();
+    }
+    // armed add-centre tool: preview dot at the snapped drop position
+    if (ui.addCenterGhost) {
+      var sg = worldToScreen(view, w, h, ui.addCenterGhost);
+      ctx.beginPath();
+      ctx.arc(sg.x, sg.y, 5, 0, Math.PI * 2);
+      ctx.strokeStyle = ACCENT;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(sg.x, sg.y, 1.75, 0, Math.PI * 2);
+      ctx.fillStyle = ACCENT;
+      ctx.fill();
     }
   }
 
@@ -241,14 +266,19 @@ window.ZW = window.ZW || {};
       ctx.fillStyle = selected ? ACCENT : 'rgba(23,23,23,0.55)';
       ctx.fill();
     } else {
-      var ang = ex.rot * Math.PI / state.n;      // line direction, ζ steps
-      var seg = clipLine(view, w, h, -Math.sin(ang), Math.cos(ang),
-        ex.x * -Math.sin(ang) + ex.y * Math.cos(ang));
-      if (seg) {
-        ctx.beginPath();
-        ctx.moveTo(seg[0].x, seg[0].y);
-        ctx.lineTo(seg[1].x, seg[1].y);
-        ctx.stroke();
+      // a committed line extra is part of the arrangement (its edges are
+      // drawn with the skeleton) — draw only its anchor handle here; the
+      // ghost of an armed line still needs the stroke
+      if (ghost || !state.clipRect) {
+        var ang = ex.rot * Math.PI / state.n;      // line direction, ζ steps
+        var seg = clipLine(view, w, h, -Math.sin(ang), Math.cos(ang),
+          ex.x * -Math.sin(ang) + ex.y * Math.cos(ang));
+        if (seg) {
+          ctx.beginPath();
+          ctx.moveTo(seg[0].x, seg[0].y);
+          ctx.lineTo(seg[1].x, seg[1].y);
+          ctx.stroke();
+        }
       }
       ctx.fillStyle = selected ? ACCENT : 'rgba(23,23,23,0.55)';
       ctx.fillRect(s.x - 3.5, s.y - 3.5, 7, 7);
@@ -268,7 +298,7 @@ window.ZW = window.ZW || {};
 
   function drawSymmetry(ctx, state, ui, view, w, h) {
     var s = state.symmetry;
-    if (!s || state.mode !== 'compose') return;
+    if (!s || state.mode !== 'design') return;
     var selected = !!ui.symSelected;
     var col = selected ? ACCENT : 'rgba(15,111,106,0.9)';
     var ctr = worldToScreen(view, w, h, s);

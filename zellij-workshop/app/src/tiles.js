@@ -142,6 +142,40 @@ window.ZW = window.ZW || {};
     return { name: name, vertices: pts.length, kind: 'polygon' };
   }
 
+  /* ---------- starburst centres included in a tile ------------- */
+
+  // A tile "includes" a starburst centre when the centre lies inside its
+  // outer loop(s) and outside its holes, or on any boundary edge. Such
+  // centres become snappable points of every instance of the tile, so
+  // they are stored (centroid-relative, like the loops) on the tile.
+  // loops: world-coordinate boundary loops; outerCount leading outers.
+  function includedCenters(loops, outerCount, centers, tol) {
+    var out = [];
+    if (!loops.length || !centers || !centers.length) return out;
+    function inArea(p) {
+      var inOuter = false;
+      for (var i = 0; i < loops.length; i++) {
+        if (ZW.geo.pointInPolygon(loops[i], p.x, p.y)) {
+          if (i < outerCount) inOuter = true;
+          else return false;               // strictly inside a hole
+        }
+      }
+      if (inOuter) return true;
+      for (i = 0; i < loops.length; i++) {
+        for (var j = 0; j < loops[i].length; j++) {
+          if (ZW.geo.distToSegment(p, loops[i][j], loops[i][(j + 1) % loops[i].length]) <= tol) {
+            return true;                   // on a boundary edge
+          }
+        }
+      }
+      return false;
+    }
+    centers.forEach(function (c) {
+      if (inArea(c)) out.push({ x: c.x, y: c.y });
+    });
+    return out;
+  }
+
   /* ---------- transforms ------------------------------------ */
 
   // Instance transform applied to a local point.
@@ -302,7 +336,9 @@ window.ZW = window.ZW || {};
 
   // Build a tile record from selected faces of the arrangement.
   // Tile loops are stored relative to the outer-loop centroid.
-  function createTile(faces, selected, vmap) {
+  // centers: starburst centres — those inside the selection become
+  // snappable points of the tile (stored centroid-relative).
+  function createTile(faces, selected, vmap, centers) {
     var loops = boundaryLoops(faces, selected, vmap);
     if (!loops.length) return null;
 
@@ -340,10 +376,12 @@ window.ZW = window.ZW || {};
       if (a > best) { best = a; outerIdx = i; }
     });
     var pivot = ZW.geo.polygonCentroid(outers[outerIdx]);
+    var worldLoops = loops;              // outers.concat(holes), world coords
     loops = outers.concat(holes);
     var local = loops.map(function (loop) {
       return loop.map(function (p) { return { x: p.x - pivot.x, y: p.y - pivot.y }; });
     });
+    var centerPts = includedCenters(worldLoops, outers.length, centers, 1e-6);
 
     var info = classifyLoop(outers[outerIdx]);
     return {
@@ -351,6 +389,9 @@ window.ZW = window.ZW || {};
       name: info.name,
       vertices: info.vertices,
       loops: local,
+      centers: centerPts.map(function (p) {
+        return { x: p.x - pivot.x, y: p.y - pivot.y };
+      }),
       outerCount: outers.length,
       color: GLAZES[0]
     };
@@ -358,7 +399,9 @@ window.ZW = window.ZW || {};
 
   // Build a tile directly from a clicked polygon (compose mode).
   // Points are world coords; the tile is stored relative to its centroid.
-  function tileFromPoints(pts) {
+  // centers: starburst centres inside the polygon become snappable
+  // points of the tile.
+  function tileFromPoints(pts, centers) {
     var clean = cleanCollinear(pts.slice());
     if (clean.length < 3) return null;
     if (Math.abs(ZW.geo.polygonArea(clean)) < 1e-9) return null;
@@ -367,12 +410,16 @@ window.ZW = window.ZW || {};
     var local = clean.map(function (p) {
       return { x: p.x - pivot.x, y: p.y - pivot.y };
     });
+    var centerPts = includedCenters([clean], 1, centers, 1e-6);
     var info = classifyLoop(clean);
     return {
       id: 'tile-' + Date.now().toString(36) + '-' + (nextTileNumber++),
       name: info.name,
       vertices: info.vertices,
       loops: [local],
+      centers: centerPts.map(function (p) {
+        return { x: p.x - pivot.x, y: p.y - pivot.y };
+      }),
       outerCount: 1,
       color: GLAZES[0]
     };
