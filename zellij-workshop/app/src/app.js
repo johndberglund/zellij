@@ -251,11 +251,15 @@ window.ZW = window.ZW || {};
     return pickArr;
   }
 
-  // Snap targets for dragging a starburst centre: the crossings of all
-  // *other* starbursts' lines (computed once at drag start, so the
-  // targets don't shift under the cursor), plus the other centres and
-  // every crossing of those lines with tile edges and extra lines —
-  // i.e. all intersections the construction can snap onto.
+  // Snap targets for dragging a starburst centre, all STATIC ones computed
+  // once at drag start so they don't shift under the cursor: the other
+  // centres, the crossings of all *other* starbursts' lines (infinite-line
+  // pairs), every tile vertex and tile-included starburst centre, the
+  // extra anchors and extra×extra crossings, and every crossing of the
+  // other lines with tile edges and extra-line segments. Intersections
+  // involving the dragged centre's OWN lines (or of tile edges with each
+  // other / with the skeleton) move as it drags, so those are added live
+  // per cursor position in the pointermove handler — see crossingTargetsNear.
   function buildCenterSnapTargets(exclude) {
     var targets = [];
     var lines = [];
@@ -274,23 +278,47 @@ window.ZW = window.ZW || {};
         if (p) targets.push(p);
       }
     }
-    // The other starbursts' lines × tile edges and extra-line segments:
-    // line×segment tests are cheap (line count is small), so this stays
-    // flat even with thousands of placed tiles.
+    // Tile vertices, tile-included starburst centres, and the segments
+    // for the line crossings below.
     var segs = [];
     state.instances.forEach(function (inst) {
       var tile = R.tileById(state, inst.tileId);
-      if (tile) segs = segs.concat(instanceEdgesWorld(tile, inst));
+      if (!tile) return;
+      var oc = tile.outerCount || 1;
+      for (var li = 0; li < oc; li++) {
+        tile.loops[li].forEach(function (p) {
+          targets.push(T.transformPoint(p, inst, state.n));
+        });
+      }
+      if (tile.centers) {
+        tile.centers.forEach(function (p) {
+          targets.push(T.transformPoint(p, inst, state.n));
+        });
+      }
+      segs = segs.concat(instanceEdgesWorld(tile, inst));
     });
+    var extraSegs = [];
     state.extras.forEach(function (ex) {
+      targets.push({ x: ex.x, y: ex.y });          // the extra's own anchor
+      extraSegs = extraSegs.concat(extraSegments(ex));
       if (ex.type === 'line') segs = segs.concat(extraSegments(ex));
     });
+    // The other starbursts' lines × tile edges and extra-line segments:
+    // line×segment tests are cheap (line count is small), so this stays
+    // flat even with thousands of placed tiles.
     lines.forEach(function (L) {
       segs.forEach(function (s) {
         var p = lineSegIntersect(L, s);
         if (p) targets.push(p);
       });
     });
+    // Extra × extra crossings (few extras, so the all-pairs pass is tiny)
+    for (var a = 0; a < extraSegs.length; a++) {
+      for (var b = a + 1; b < extraSegs.length; b++) {
+        var xp = segCross(extraSegs[a], extraSegs[b]);
+        if (xp) targets.push(xp);
+      }
+    }
     return targets;
   }
 
@@ -1585,7 +1613,7 @@ window.ZW = window.ZW || {};
   // This is what makes EVERY intersection snappable: lines × starbursts,
   // lines × tile edges, starbursts × tile edges, tile edges × tile
   // edges, in every snapping context (draw, stamp, drag, place).
-  function crossingTargetsNear(points, excludeSet, excludeExtra) {
+  function crossingTargetsNear(points, excludeSet, excludeExtra, excludeCenter) {
     if (!Array.isArray(points)) points = [points];
     var r = SNAP_DIST / state.view.scale;
     var segs = collectTargetLines(excludeSet, excludeExtra).filter(function (s) {
@@ -1594,6 +1622,20 @@ window.ZW = window.ZW || {};
       }
       return false;
     });
+    // While a centre is being dragged its own lines move with it, so
+    // their crossings (including their concurrence at the centre itself,
+    // which would shadow every real target) are not snap targets — drop
+    // segments lying on any of that centre's lines.
+    if (excludeCenter != null && state.centers[excludeCenter]) {
+      var cc = state.centers[excludeCenter];
+      var clines = geo.starburstLines(cc.x, cc.y, cc.petals || state.n, cc.rot);
+      segs = segs.filter(function (s) {
+        return !clines.some(function (L) {
+          return Math.abs(s.a.x * L.nx + s.a.y * L.ny - L.c) < 1e-7 &&
+                 Math.abs(s.b.x * L.nx + s.b.y * L.ny - L.c) < 1e-7;
+        });
+      });
+    }
     var pts = [];
     for (var i = 0; i < segs.length; i++) {
       for (var j = i + 1; j < segs.length; j++) {
@@ -1989,12 +2031,20 @@ window.ZW = window.ZW || {};
       var grab = ui.dragGrab || { x: 0, y: 0 };
       // the grabbed point (centre or own-crossing) rides under the cursor
       var snapped = null;
-      if (state.opts.snap && ui.centerSnapTargets) {
+      if (state.opts.snap) {
         var bestD = SNAP_DIST / state.view.scale;
-        ui.centerSnapTargets.forEach(function (t) {
+        var scanTargets = function (t) {
           var d = Math.hypot(t.x - w.x, t.y - w.y);
           if (d < bestD) { bestD = d; snapped = t; }
-        });
+        };
+        if (ui.centerSnapTargets) ui.centerSnapTargets.forEach(scanTargets);
+        // live: every STATIC intersection near the cursor — tile×tile,
+        // skeleton×tile edge (line extras and other centres included),
+        // extra×tile edge. The dragged centre's own lines are excluded
+        // (they move with it); the precomputed list above holds the
+        // remaining static targets, so nothing here can be a no-op
+        // self-target at the centre
+        crossingTargetsNear([w], null, null, ui.dragCenter).forEach(scanTargets);
       }
       if (snapped) {
         c.x = snapped.x - grab.x;
