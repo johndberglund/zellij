@@ -358,7 +358,7 @@ input.rot-div:focus{border-color:var(--accent);outline:none}
         <button class="btn primary" id="make-tile" disabled>Create tile</button>
         <button class="btn" id="clear-sel" disabled>Clear</button>
       </div>
-      <p class="micro">CLICK REGIONS — BOUNDED BY STARBURST LINES, EXTRA LINES OR TILE EDGES — JOIN SEVERAL INTO ONE TILE</p>
+      <p class="micro">CLICK REGIONS — BOUNDED BY STARBURST LINES, EXTRA LINES OR TILE EDGES — JOIN SEVERAL INTO ONE TILE · FOLLOWS ACTIVE SYMMETRY (ALT+CLICK FOR ONE)</p>
     </section>
 
     <section>
@@ -380,12 +380,17 @@ input.rot-div:focus{border-color:var(--accent);outline:none}
         <span class="micro" id="rot-div-echo">ζ</span>
       </div>
       <p class="micro" id="sel-inst">NO TILE SELECTED — CLICK ONE TO MOVE OR DELETE IT</p>
+      <div class="btn-row">
+        <button class="btn" id="merge-tiles" disabled title="Combine selected placed tiles into one new library tile (union)">Merge into tile</button>
+        <button class="btn" id="subtract-tiles" disabled title="Subtract the other selected tiles from the first-selected tile into a new library tile">Subtract tiles</button>
+      </div>
       <button class="btn" id="delete-instance" disabled>Delete selected tile</button>
       <div class="btn-row">
+        <button class="btn toggle" id="add-starburst" aria-pressed="false" title="Place a starburst — shows the whole starburst before dropping (R rotates, F flips, b in petals box, Esc cancels)">+ Starburst</button>
         <button class="btn toggle" id="add-line" aria-pressed="false" title="Place a straight line — it cuts the arrangement like a starburst line (R rotates it)">+ Line</button>
         <button class="btn toggle" id="draw-tile" aria-pressed="false" title="Draw a new tile by clicking vertices">Draw tile</button>
         <button class="btn toggle" id="draw-river" aria-pressed="false" title="Draw a river: a closed loop 1 unit wide, legs one spacing long, from centre to centre">Draw river</button>
-        <button class="btn toggle" id="add-symmetry" aria-pressed="false" title="Place a symmetry centre: stamps repeat by C_b rotations, or D_b rotations + reflections (F toggles, R aligns, b in the petals box)">+ Symmetry</button>
+        <button class="btn toggle" id="add-symmetry" aria-pressed="false" title="Place a symmetry centre: tiles, lines and starbursts repeat by C_b rotations, or D_b rotations + reflections (F toggles, R aligns, b in the petals box)">+ Symmetry</button>
       </div>
       <div class="btn-row rot-step-row">
         <label class="micro" for="petals">STARBURST PETALS b&nbsp;=</label>

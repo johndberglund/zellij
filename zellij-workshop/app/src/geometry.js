@@ -394,6 +394,49 @@ window.ZW = window.ZW || {};
     return inside;
   }
 
+  // Return a point guaranteed strictly inside simple polygon pts (even if
+  // pts is non-convex so its centroid lies outside). Tries centroid first;
+  // falls back to horizontal scanlines midway between distinct vertex y's.
+  function interiorPoint(pts) {
+    if (!pts || pts.length < 3) return null;
+    var c = polygonCentroid(pts);
+    if (pointInPolygon(pts, c.x, c.y)) {
+      var minD = Infinity;
+      for (var i = 0; i < pts.length; i++) {
+        var d = distToSegment(c, pts[i], pts[(i + 1) % pts.length]);
+        if (d < minD) minD = d;
+      }
+      if (minD > 1e-7) return c;
+    }
+    var ys = pts.map(function (p) { return p.y; }).sort(function (a, b) { return a - b; });
+    var uy = [];
+    for (var k = 0; k < ys.length; k++) {
+      if (!uy.length || ys[k] - uy[uy.length - 1] > 1e-9) uy.push(ys[k]);
+    }
+    var bestPt = null, bestScore = -1;
+    for (var s = 0; s + 1 < uy.length; s++) {
+      var dy = uy[s + 1] - uy[s];
+      var yMid = (uy[s] + uy[s + 1]) / 2;
+      var xs = [];
+      for (var e = 0; e < pts.length; e++) {
+        var a = pts[e], b = pts[(e + 1) % pts.length];
+        if ((a.y > yMid) !== (b.y > yMid)) {
+          xs.push(a.x + (b.x - a.x) * (yMid - a.y) / (b.y - a.y));
+        }
+      }
+      xs.sort(function (u, v) { return u - v; });
+      for (var m = 0; m + 1 < xs.length; m += 2) {
+        var dx = xs[m + 1] - xs[m];
+        var score = Math.min(dx, dy);
+        if (score > bestScore) {
+          bestScore = score;
+          bestPt = { x: (xs[m] + xs[m + 1]) / 2, y: yMid };
+        }
+      }
+    }
+    return bestPt || c;
+  }
+
   function polygonBBox(pts) {
     var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (var i = 0; i < pts.length; i++) {
@@ -495,6 +538,7 @@ window.ZW = window.ZW || {};
     polygonArea: polygonArea,
     polygonCentroid: polygonCentroid,
     pointInPolygon: pointInPolygon,
+    interiorPoint: interiorPoint,
     polygonBBox: polygonBBox,
     distToSegment: distToSegment
   };

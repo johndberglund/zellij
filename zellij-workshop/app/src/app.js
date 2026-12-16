@@ -44,6 +44,7 @@ window.ZW = window.ZW || {};
 
   var ui = {
     hoverFace: null,
+    hoverFaces: null,
     hoverCenter: null,
     dragCenter: null,
     selectedCenter: null,     // index into state.centers (like dragCenter)
@@ -56,11 +57,14 @@ window.ZW = window.ZW || {};
     armedExtraRot: 0,         // rotation applied to the next dropped extra
     symArmed: false,          // symmetry-placement tool active
     symSelected: false,       // the symmetry centre is selected
+    liveOrbit: null,          // { kind, primary, members } — symmetric copies linked while adjusting
     dragSym: null,
     armedRot: 0,
     armedReflect: false,
     ghost: null,
+    ghostCopies: null,
     ghostExtra: null,
+    ghostExtraCopies: null,
     drawing: null,            // { pts: [], cursor: null } — draw-tile polyline
     marquee: null,            // { x0, y0, x1, y1, additive } — screen coords
     clipboard: [],            // copied group, relative to its bbox min
@@ -70,6 +74,7 @@ window.ZW = window.ZW || {};
     spaceDown: false,
     downPos: null,
     addCenterGhost: null,     // snapped preview position of the add-centre tool
+    addCenterGhostCopies: null,
     dragInstance: null,       // { id, startX, startY, origins, vertex }
     dragExtra: null,
     centerSnap: null,         // vertex the dragged centre is snapped to
@@ -100,20 +105,28 @@ window.ZW = window.ZW || {};
     optGrid: $('opt-grid'), optSnap: $('opt-snap'), optConstruction: $('opt-construction'),
     optMating: $('opt-mating'),
     selInst: $('sel-inst'), deleteInstance: $('delete-instance'),
+    mergeTiles: $('merge-tiles'), subtractTiles: $('subtract-tiles'),
     saveProject: $('save-project'), loadProject: $('load-project'),
     loadFile: $('load-file'), exportSvg: $('export-svg'),
     importTiles: $('import-tiles'), importTilesFile: $('import-tiles-file'),
-    addLine: $('add-line'), drawTile: $('draw-tile'), addSymmetry: $('add-symmetry'),
+    addStarburst: $('add-starburst'), addLine: $('add-line'),
+    drawTile: $('draw-tile'), addSymmetry: $('add-symmetry'),
     drawRiver: $('draw-river'), presetRow: $('preset-row'), pickSpacing: $('pick-spacing'),
     modalBackdrop: $('modal-backdrop'), modalTitle: $('modal-title'),
     modalBody: $('modal-body'), modalButtons: $('modal-buttons')
   };
+
+  function setExtraButtonsPressed() {
+    el.addLine.setAttribute('aria-pressed', String(ui.armedExtra === 'line'));
+    if (el.addStarburst) el.addStarburst.setAttribute('aria-pressed', String(ui.armedExtra === 'starburst'));
+  }
 
   /* ---------------- arrangement ---------------------------- */
 
   function rebuild() {
     state.selection.clear();
     ui.hoverFace = null;
+    ui.hoverFaces = null;
     pickDirty = true;
     if (!state.centers.length && !state.extras.length) {
       state.verts = []; state.edges = []; state.faces = []; state.clipRect = null;
@@ -189,6 +202,7 @@ window.ZW = window.ZW || {};
     if (pickArr && !pickDirty) return pickArr;
     pickDirty = false;
     ui.hoverFace = null;
+    ui.hoverFaces = null;
     if (!state.clipRect) {
       pickArr = { verts: [], edges: [], faces: [] };
     } else {
@@ -263,8 +277,9 @@ window.ZW = window.ZW || {};
   function buildCenterSnapTargets(exclude) {
     var targets = [];
     var lines = [];
+    var exclSet = exclude instanceof Set ? exclude : null;
     state.centers.forEach(function (c, i) {
-      if (i === exclude) return;
+      if (exclSet ? exclSet.has(c) : i === exclude) return;
       targets.push({ x: c.x, y: c.y });
       lines = lines.concat(geo.starburstLines(c.x, c.y, c.petals || state.n, c.rot));
     });
@@ -453,13 +468,22 @@ window.ZW = window.ZW || {};
     ui.river = null;
     el.drawRiver.setAttribute('aria-pressed', String(ui.riverArmed));
     if (ui.riverArmed) {
+      clearLiveOrbit();
       ui.armedTileId = null;               // one tool at a time
       ui.ghost = null;
+      ui.ghostCopies = null;
       ui.armedExtra = null;
       ui.ghostExtra = null;
+      ui.ghostExtraCopies = null;
+      ui.addCenterArmed = false;
+      ui.addCenterGhost = null;
+      ui.addCenterGhostCopies = null;
+      ui.symArmed = false;
       ui.drawing = null;
+      el.addCenter.setAttribute('aria-pressed', 'false');
+      el.addSymmetry.setAttribute('aria-pressed', 'false');
       el.drawTile.setAttribute('aria-pressed', 'false');
-      el.addLine.setAttribute('aria-pressed', 'false');
+      setExtraButtonsPressed();
       refreshTileList();
     }
     updateSelInstUI();
@@ -506,7 +530,7 @@ window.ZW = window.ZW || {};
   // k·ζ ≤ 90°. When k·ζ happens to equal 90° the rhombus is a square,
   // but that is incidental — there is no separate square preset.
   // The family defaults to k = 1 (angle ζ).
-  function applyPreset(name) {
+  function applyPreset(name, skipHistory) {
     name = normPreset(name);
     var a = state.spacing, n = state.n;
     if (name === 'pair') {
@@ -523,10 +547,12 @@ window.ZW = window.ZW || {};
       name = 'rhombus-' + k;
     }
     state.preset = name;
+    clearLiveOrbit();
     ui.selectedCenter = null;      // the list was replaced wholesale
     rebuild();
     refreshCentersList();
-    saveSoon();
+    updateSelInstUI();
+    saveSoon(skipHistory);
   }
 
   function presetButton(name, label, title) {
@@ -582,11 +608,18 @@ window.ZW = window.ZW || {};
     document.querySelectorAll('.mode').forEach(function (b) {
       b.classList.toggle('is-active', b.dataset.mode === mode);
     });
+    clearLiveOrbit();
     ui.hoverFace = null;
+    ui.hoverFaces = null;
     ui.hoverCrossing = null;
     ui.ghost = null;
+    ui.ghostCopies = null;
+    ui.ghostExtra = null;
+    ui.ghostExtraCopies = null;
     ui.addCenterGhost = null;
+    ui.addCenterGhostCopies = null;
     if (mode === 'pick') invalidatePick();
+    updateSelInstUI();
     updateHint();
     requestDraw();
   }
@@ -594,7 +627,9 @@ window.ZW = window.ZW || {};
   function updateHint(extra) {
     var base;
     if (state.mode === 'pick') {
-      base = 'Click a region to select it — regions are bounded by starburst lines, extra lines and tile edges · click again to deselect';
+      base = state.symmetry
+        ? 'Click a region to select all symmetric copies (' + symLabel() + ') · Alt+click picks a single region · click again to deselect'
+        : 'Click a region to select it — regions are bounded by starburst lines, extra lines and tile edges · click again to deselect';
     } else {
       base = ui.riverArmed
         ? (ui.river && ui.river.pts.length
@@ -609,12 +644,16 @@ window.ZW = window.ZW || {};
             : ui.drawing
               ? 'Click tile vertices or line crossings — click the first point again or press Enter to finish · Esc cancels'
               : ui.symArmed
-                ? 'Click to place the symmetry centre — stamps then repeat by C_b rotations (F on the selected centre adds reflections, R aligns, b in the petals box) · Esc or re-click the button to finish'
-                : ui.armedExtra === 'line'
-                  ? 'Click to drop a line — it cuts the arrangement like a starburst line · R rotates it first (ghost shows the angle), select a placed line and press R to rotate, F to flip · Esc or re-click the button to finish'
-                  : ui.armedTileId
-                    ? 'Click to stamp · hover an edge to mate it · R rotates ' + rotStepLabel() + ' · F reflect · Esc or re-click the tile to finish'
-                    : 'Pick a library tile to stamp it · drag centres, crossings, tiles and lines to move them (they snap to every intersection) · click a centre to select it — R/F twist it, petals box sets b, Del removes it · drag empty space for a group · Space/middle-drag pans · scroll zooms';
+                ? 'Click to place the symmetry centre — tiles, lines and starbursts then repeat by C_b rotations (F on the selected centre adds reflections, R aligns, b in the petals box) · Esc or re-click the button to finish'
+                : ui.armedExtra === 'starburst'
+                  ? 'Click to drop a starburst — full preview snaps to every intersection · R rotates ' + rotStepLabel() + ' · F flips · b in the petals box · Esc or re-click the button to finish'
+                  : ui.armedExtra === 'line'
+                    ? 'Click to drop a line — it cuts the arrangement like a starburst line · R rotates it first (ghost shows the angle), select a placed line and press R to rotate, F to flip · Esc or re-click the button to finish'
+                    : ui.armedTileId
+                      ? 'Click to stamp · hover an edge to mate it · R rotates ' + rotStepLabel() + ' · F reflect · Esc or re-click the tile to finish'
+                      : ui.liveOrbit
+                        ? 'Symmetric copies are live (' + symLabel() + ') — drag to position · R rotates ' + rotStepLabel() + ' · F flips · Del removes all · Esc or clicking elsewhere locks them in'
+                        : 'Pick a library tile to stamp it · drag centres, crossings, tiles and lines to move them (they snap to every intersection) · click a centre to select it — R/F twist it, petals box sets b, Del removes it · drag empty space for a group · Space/middle-drag pans · scroll zooms';
     }
     el.hint.textContent = extra || base;
     if (extra) {
@@ -660,9 +699,53 @@ window.ZW = window.ZW || {};
     return null;
   }
 
-  function toggleFace(fi) {
-    if (state.selection.has(fi)) state.selection.delete(fi);
-    else state.selection.add(fi);
+  function symmetryPointCopies(pt) {
+    var s = state.symmetry;
+    if (!s) return [pt];
+    var out = [], seen = {};
+    function push(p) {
+      var key = Math.round(p.x * 1e6) + ':' + Math.round(p.y * 1e6);
+      if (seen[key]) return;
+      seen[key] = 1;
+      out.push({ x: p.x, y: p.y });
+    }
+    var g = { x: pt.x, y: pt.y, rot: 0, reflect: false };
+    var step = 2 * state.n / s.b;
+    for (var k = 0; k < s.b; k++) {
+      push(rotAboutSym(g, s, k * step));
+      if (s.kind === 'D') push(rotAboutSym(mirrorOverSym(g, s), s, k * step));
+    }
+    return out;
+  }
+
+  function symmetryFacesFor(fi, singleOnly) {
+    if (fi == null) return [];
+    if (singleOnly || !state.symmetry) return [fi];
+    var faces = getPickArrangement().faces;
+    var f = faces[fi];
+    if (!f) return [fi];
+    var pt = geo.interiorPoint(f.pts);
+    if (!pt) return [fi];
+    var pts = symmetryPointCopies(pt);
+    var out = [fi];
+    var seen = new Set([fi]);
+    for (var i = 0; i < pts.length; i++) {
+      var fj = faceAt(pts[i]);
+      if (fj != null && !seen.has(fj)) {
+        seen.add(fj);
+        out.push(fj);
+      }
+    }
+    return out;
+  }
+
+  function toggleFace(fi, singleOnly) {
+    var adding = !state.selection.has(fi);
+    var targets = symmetryFacesFor(fi, singleOnly);
+    for (var i = 0; i < targets.length; i++) {
+      if (adding) state.selection.add(targets[i]);
+      else state.selection.delete(targets[i]);
+    }
     updateSelectionUI();
     requestDraw();
   }
@@ -829,10 +912,13 @@ window.ZW = window.ZW || {};
   }
 
   function armTile(id) {
+    clearLiveOrbit();
     if (ui.armedTileId === id) {           // click the armed tile again to put it down
       ui.armedTileId = null;
       ui.ghost = null;
+      ui.ghostCopies = null;
       refreshTileList();
+      updateSelInstUI();
       updateHint();
       requestDraw();
       return;
@@ -842,12 +928,18 @@ window.ZW = window.ZW || {};
     ui.armedReflect = false;
     ui.armedExtra = null;
     ui.ghostExtra = null;
+    ui.ghostExtraCopies = null;
+    ui.addCenterArmed = false;
+    ui.addCenterGhost = null;
+    ui.addCenterGhostCopies = null;
+    el.addCenter.setAttribute('aria-pressed', 'false');
     ui.symArmed = false;
     el.addSymmetry.setAttribute('aria-pressed', 'false');
     ui.drawing = null;
     el.drawTile.setAttribute('aria-pressed', 'false');
-    el.addLine.setAttribute('aria-pressed', 'false');
+    setExtraButtonsPressed();
     refreshTileList();
+    updateSelInstUI();
     updateHint();
     requestDraw();
   }
@@ -868,14 +960,33 @@ window.ZW = window.ZW || {};
       reflect: g ? g.reflect : ui.armedReflect
     };
     var copies = symmetryCopies(base);
+    var createdIds = [];
     copies.forEach(function (cp) {
+      var id = 'inst-' + (nextInstance++);
       state.instances.push({
-        id: 'inst-' + (nextInstance++),
+        id: id,
         tileId: ui.armedTileId,
         x: cp.x, y: cp.y, rot: cp.rot, reflect: cp.reflect
       });
+      createdIds.push(id);
     });
-    if (copies.length > 1) {
+    if (state.symmetry && createdIds.length) {
+      // Keep the dropped tile selected with its symmetric copies live so
+      // the user can drag, rotate, or reflect the whole orbit into place.
+      ui.liveOrbit = { kind: 'tile', primary: createdIds[0], members: createdIds };
+      ui.armedTileId = null;
+      ui.ghost = null;
+      ui.ghostCopies = null;
+      ui.selectedInstances = new Set([createdIds[0]]);
+      ui.selectedExtra = null;
+      ui.selectedCenter = null;
+      ui.selectedRiver = null;
+      ui.symSelected = false;
+      refreshTileList();
+      updateSelInstUI();
+      updateHint(createdIds.length + (createdIds.length === 1 ? ' tile' : ' symmetric tiles') +
+        ' live (' + symLabel() + ') — drag to position · R rotate · F reflect · Esc locks in');
+    } else if (copies.length > 1) {
       updateHint(copies.length + ' tiles stamped (' + symLabel() + ' symmetry)');
     }
     invalidatePick();
@@ -901,8 +1012,13 @@ window.ZW = window.ZW || {};
     var c = state.centers[i];
     if (!c) return;
     c.rot = normCenterRot(-(c.rot || 0));
-    rebuild();
-    refreshCentersList();
+    if (liveOrbitHas('starburst', c)) {
+      syncLiveOrbit();
+      updateSelInstUI();
+    } else {
+      rebuild();
+      refreshCentersList();
+    }
     saveSoon();
   }
 
@@ -921,6 +1037,7 @@ window.ZW = window.ZW || {};
 
   function announceCenterRot(i) {
     var c = state.centers[i];
+    if (!c) return;
     var frac = zetaFracLabel(c.rot || 0);
     updateHint(centerTag(i) + ' rotated to ' +
       rotDegLabel(c.rot || 0) + '°' + (frac ? ' = ' + frac : ''));
@@ -930,10 +1047,16 @@ window.ZW = window.ZW || {};
     var c = state.centers[i];
     if (!c) return;
     c.rot = normCenterRot((c.rot || 0) + dir);
-    rebuild();
-    refreshCentersList();
+    if (liveOrbitHas('starburst', c)) {
+      syncLiveOrbit();
+      updateSelInstUI();
+      announceCenterRot(state.centers.indexOf(c));
+    } else {
+      rebuild();
+      refreshCentersList();
+      announceCenterRot(i);
+    }
     saveSoon();
-    announceCenterRot(i);
   }
 
   // rot in ζ units from the panel input. Degree entries are snapped to
@@ -948,10 +1071,16 @@ window.ZW = window.ZW || {};
       if (Math.abs(zr - k / 4) < 1e-3) zr = normCenterRot(k / 4);
     }
     c.rot = zr;
-    rebuild();
-    refreshCentersList();
+    if (liveOrbitHas('starburst', c)) {
+      syncLiveOrbit();
+      updateSelInstUI();
+      announceCenterRot(state.centers.indexOf(c));
+    } else {
+      rebuild();
+      refreshCentersList();
+      announceCenterRot(i);
+    }
     saveSoon();
-    announceCenterRot(i);
   }
 
   // Panel input: plain degrees ("22.5"), a fraction ("90/7"), or ζ
@@ -1030,11 +1159,15 @@ window.ZW = window.ZW || {};
     } else if (ui.armedTileId && ui.ghost) {
       ui.armedRot += step;
       ui.ghost.rot = ui.armedRot;
+      ui.ghostCopies = symmetryCopies(ui.ghost);
     } else if (ui.armedExtra) {
       ui.armedExtraRot = ui.armedExtra === 'line'
         ? ui.armedExtraRot + step
         : normCenterRot(ui.armedExtraRot + step);
-      if (ui.ghostExtra) ui.ghostExtra.rot = ui.armedExtraRot;
+      if (ui.ghostExtra) {
+        ui.ghostExtra.rot = ui.armedExtraRot;
+        ui.ghostExtraCopies = symmetryExtraCopies(ui.ghostExtra);
+      }
     } else if (ui.symSelected && state.symmetry) {
       state.symmetry.rot = normSymRot((state.symmetry.rot || 0) + step);
       updateSelInstUI();
@@ -1042,10 +1175,21 @@ window.ZW = window.ZW || {};
       var ex = findExtra(ui.selectedExtra);
       if (ex) {
         ex.rot = ex.type === 'line' ? ex.rot + step : normCenterRot(ex.rot + step);
-        rebuild();          // a rotated line re-cuts the arrangement
+        if (liveOrbitHas('line', ex.id)) {
+          syncLiveOrbit();
+          updateSelInstUI();
+        } else {
+          rebuild();          // a rotated line re-cuts the arrangement
+        }
       }
     } else if (ui.selectedInstances.size) {
       rotateSelection(step);
+      if (ui.liveOrbit && ui.liveOrbit.kind === 'tile') {
+        syncLiveOrbit();
+        updateSelInstUI();
+      } else {
+        invalidatePick();
+      }
     } else return;
     requestDraw();
     saveSoon();
@@ -1064,11 +1208,15 @@ window.ZW = window.ZW || {};
       ui.armedRot = -ui.armedRot;
       ui.ghost.reflect = ui.armedReflect;
       ui.ghost.rot = ui.armedRot;
+      ui.ghostCopies = symmetryCopies(ui.ghost);
     } else if (ui.armedExtra) {
       ui.armedExtraRot = ui.armedExtra === 'line'
         ? -ui.armedExtraRot
         : normCenterRot(-ui.armedExtraRot);
-      if (ui.ghostExtra) ui.ghostExtra.rot = ui.armedExtraRot;
+      if (ui.ghostExtra) {
+        ui.ghostExtra.rot = ui.armedExtraRot;
+        ui.ghostExtraCopies = symmetryExtraCopies(ui.ghostExtra);
+      }
     } else if (ui.symSelected && state.symmetry) {
       // F toggles the symmetry kind: cyclic <-> dihedral
       state.symmetry.kind = state.symmetry.kind === 'D' ? 'C' : 'D';
@@ -1077,9 +1225,23 @@ window.ZW = window.ZW || {};
         (state.symmetry.kind === 'D' ? ' — rotations + reflections' : ' — rotations only'));
     } else if (ui.selectedExtra) {
       var ex = findExtra(ui.selectedExtra);
-      if (ex) ex.rot = ex.type === 'line' ? -ex.rot : normCenterRot(-ex.rot);
+      if (ex) {
+        ex.rot = ex.type === 'line' ? -ex.rot : normCenterRot(-ex.rot);
+        if (liveOrbitHas('line', ex.id)) {
+          syncLiveOrbit();
+          updateSelInstUI();
+        } else if (ex.type === 'line') {
+          rebuild();
+        }
+      }
     } else if (ui.selectedInstances.size) {
       reflectSelection();
+      if (ui.liveOrbit && ui.liveOrbit.kind === 'tile') {
+        syncLiveOrbit();
+        updateSelInstUI();
+      } else {
+        invalidatePick();
+      }
     } else return;
     requestDraw();
     saveSoon();
@@ -1108,21 +1270,29 @@ window.ZW = window.ZW || {};
   }
 
   function armExtra(type) {
+    clearLiveOrbit();
     if (ui.armedExtra === type) {          // re-click the button to put the tool down
       ui.armedExtra = null;
       ui.ghostExtra = null;
+      ui.ghostExtraCopies = null;
     } else {
       ui.armedExtra = type;
       ui.armedExtraRot = 0;
       ui.armedTileId = null;
       ui.ghost = null;
+      ui.ghostCopies = null;
+      ui.addCenterArmed = false;
+      ui.addCenterGhost = null;
+      ui.addCenterGhostCopies = null;
+      el.addCenter.setAttribute('aria-pressed', 'false');
       ui.drawing = null;
       ui.symArmed = false;
       el.addSymmetry.setAttribute('aria-pressed', 'false');
       el.drawTile.setAttribute('aria-pressed', 'false');
       refreshTileList();
     }
-    el.addLine.setAttribute('aria-pressed', String(ui.armedExtra === 'line'));
+    setExtraButtonsPressed();
+    updateSelInstUI();
     updateHint();
     requestDraw();
   }
@@ -1130,24 +1300,33 @@ window.ZW = window.ZW || {};
   /* ---------------- symmetry centre tool --------------------- */
 
   function armSymmetry() {
+    clearLiveOrbit();
     ui.symArmed = !ui.symArmed;
     if (ui.symArmed) {
       ui.armedTileId = null;
       ui.ghost = null;
+      ui.ghostCopies = null;
       ui.armedExtra = null;
       ui.ghostExtra = null;
+      ui.ghostExtraCopies = null;
+      ui.addCenterArmed = false;
+      ui.addCenterGhost = null;
+      ui.addCenterGhostCopies = null;
       ui.drawing = null;
+      el.addCenter.setAttribute('aria-pressed', 'false');
       el.drawTile.setAttribute('aria-pressed', 'false');
-      el.addLine.setAttribute('aria-pressed', 'false');
+      setExtraButtonsPressed();
       refreshTileList();
     }
     el.addSymmetry.setAttribute('aria-pressed', String(ui.symArmed));
+    updateSelInstUI();
     updateHint();
     requestDraw();
   }
 
   // Place (or move) the symmetry centre; keeps kind/b/alignment.
   function placeSymmetry(w) {
+    clearLiveOrbit();
     var p = { x: w.x, y: w.y };
     if (state.opts.snap) {
       var sd = pointSnapDelta(p);
@@ -1162,10 +1341,11 @@ window.ZW = window.ZW || {};
     ui.symSelected = true;
     ui.selectedInstances = new Set();
     ui.selectedExtra = null;
+    ui.selectedCenter = null;
     updateSelInstUI();
     saveSoon();
     updateHint('Symmetry ' + symLabel() + ' at (' + fmt(p.x) + ', ' + fmt(p.y) +
-      ') — stamps repeat by ' + (state.symmetry.kind === 'D' ? 'rotations + reflections' : 'rotations') +
+      ') — tiles, lines & starbursts repeat by ' + (state.symmetry.kind === 'D' ? 'rotations + reflections' : 'rotations') +
       ' · R aligns · F toggles C/D · b in the petals box · Del removes');
   }
 
@@ -1179,14 +1359,81 @@ window.ZW = window.ZW || {};
   function dropExtra() {
     var g = ui.ghostExtra;
     if (!g) return;
-    var rec = {
-      id: 'extra-' + (nextExtra++),
-      type: g.type, x: g.x, y: g.y, rot: g.rot || 0
-    };
-    if (g.type === 'starburst' && g.petals && g.petals !== state.n) rec.petals = g.petals;
-    state.extras.push(rec);
-    rebuild();            // a dropped line becomes an arrangement line
+    if (g.type === 'starburst') {
+      var bp = g.petals || pendingPetals();
+      var cCopies = symmetryCenterCopies({ x: g.x, y: g.y, rot: g.rot || 0, petals: bp });
+      var createdRefs = [];
+      cCopies.forEach(function (cp) {
+        var dup = state.centers.some(function (ex) { return sameStarburst(ex, cp); });
+        if (dup) return;
+        var c = { x: cp.x, y: cp.y };
+        if (cp.rot) c.rot = cp.rot;
+        if (bp !== state.n) c.petals = bp;
+        state.centers.push(c);
+        createdRefs.push(c);
+      });
+      if (!createdRefs.length) return;
+      if (state.symmetry) {
+        ui.liveOrbit = { kind: 'starburst', primary: createdRefs[0], members: createdRefs };
+        ui.armedExtra = null;
+        ui.ghostExtra = null;
+        ui.ghostExtraCopies = null;
+        setExtraButtonsPressed();
+        ui.selectedCenter = state.centers.indexOf(createdRefs[0]);
+        ui.selectedInstances = new Set();
+        ui.selectedExtra = null;
+        ui.selectedRiver = null;
+        ui.symSelected = false;
+      }
+      touchCustom();
+      rebuild();
+      refreshCentersList();
+      updateSelInstUI();
+      if (state.symmetry) {
+        updateHint(createdRefs.length + (createdRefs.length === 1 ? ' starburst' : ' symmetric starbursts') +
+          ' live (' + symLabel() + ') — drag to position · R rotate · F flip · Esc locks in');
+      }
+      saveSoon();
+      requestDraw();
+      return;
+    }
+    var copies = symmetryExtraCopies(g);
+    var createdIds = [];
+    copies.forEach(function (cp) {
+      if (cp.type === 'line') {
+        var ln = lineExtraLine(cp);
+        var dup = state.extras.some(function (ex) {
+          return ex.type === 'line' && sameInfiniteLine(lineExtraLine(ex), ln);
+        });
+        if (dup) return;
+      }
+      var id = 'extra-' + (nextExtra++);
+      var rec = {
+        id: id,
+        type: cp.type, x: cp.x, y: cp.y, rot: cp.rot || 0
+      };
+      state.extras.push(rec);
+      createdIds.push(id);
+    });
+    if (!createdIds.length) return;
+    if (state.symmetry) {
+      ui.liveOrbit = { kind: 'line', primary: createdIds[0], members: createdIds };
+      ui.armedExtra = null;
+      ui.ghostExtra = null;
+      ui.ghostExtraCopies = null;
+      setExtraButtonsPressed();
+      ui.selectedExtra = createdIds[0];
+      ui.selectedInstances = new Set();
+      ui.selectedCenter = null;
+      ui.selectedRiver = null;
+      ui.symSelected = false;
+    }
+    rebuild();            // dropped line(s) become arrangement lines
     updateSelInstUI();
+    if (state.symmetry) {
+      updateHint(createdIds.length + (createdIds.length === 1 ? ' line' : ' symmetric lines') +
+        ' live (' + symLabel() + ') — drag to position · R rotate · F flip · Esc locks in');
+    }
     saveSoon();
     requestDraw();
   }
@@ -1305,6 +1552,7 @@ window.ZW = window.ZW || {};
   }
 
   function toggleDrawing() {
+    clearLiveOrbit();
     if (ui.drawing) {
       ui.drawing = null;
       el.drawTile.setAttribute('aria-pressed', 'false');
@@ -1312,14 +1560,21 @@ window.ZW = window.ZW || {};
       ui.drawing = { pts: [], cursor: null };
       ui.armedTileId = null;
       ui.ghost = null;
+      ui.ghostCopies = null;
       ui.armedExtra = null;
       ui.ghostExtra = null;
+      ui.ghostExtraCopies = null;
+      ui.addCenterArmed = false;
+      ui.addCenterGhost = null;
+      ui.addCenterGhostCopies = null;
       ui.symArmed = false;
+      el.addCenter.setAttribute('aria-pressed', 'false');
       el.addSymmetry.setAttribute('aria-pressed', 'false');
-      el.addLine.setAttribute('aria-pressed', 'false');
+      setExtraButtonsPressed();
       el.drawTile.setAttribute('aria-pressed', 'true');
       refreshTileList();
     }
+    updateSelInstUI();
     updateHint();
     requestDraw();
   }
@@ -1332,6 +1587,36 @@ window.ZW = window.ZW || {};
 
   function deleteSelected() {
     var did = false, removedCenter = false;
+    if (ui.liveOrbit) {
+      var orb = ui.liveOrbit;
+      ui.liveOrbit = null;
+      if (orb.kind === 'tile') {
+        var idSet = new Set(orb.members);
+        state.instances = state.instances.filter(function (i) { return !idSet.has(i.id); });
+        ui.selectedInstances = new Set();
+        did = true;
+      } else if (orb.kind === 'line') {
+        var exSet = new Set(orb.members);
+        state.extras = state.extras.filter(function (e) { return !exSet.has(e.id); });
+        ui.selectedExtra = null;
+        did = true;
+      } else if (orb.kind === 'starburst') {
+        var cSet = new Set(orb.members);
+        state.centers = state.centers.filter(function (c) { return !cSet.has(c); });
+        ui.selectedCenter = null;
+        removedCenter = true;
+        did = true;
+      }
+      if (did) {
+        rebuild();
+        if (removedCenter) { touchCustom(); refreshCentersList(); }
+        updateSelInstUI();
+        updateHint();
+        requestDraw();
+        saveSoon();
+      }
+      return;
+    }
     if (ui.symSelected && state.symmetry) {
       state.symmetry = null;
       ui.symSelected = false;
@@ -1378,11 +1663,164 @@ window.ZW = window.ZW || {};
     }
   }
 
+  function pointInTileLoops(loops, x, y) {
+    var odd = false;
+    for (var i = 0; i < loops.length; i++) {
+      if (geo.pointInPolygon(loops[i], x, y)) odd = !odd;
+    }
+    return odd;
+  }
+
+  // Create a new library tile by boolean union ('union') or difference
+  // ('subtract', first selected minus the rest) of selected placed tiles.
+  function createTileFromBoolean(op) {
+    var ids;
+    if (op === 'union' && ui.liveOrbit && ui.liveOrbit.kind === 'tile' &&
+        ui.liveOrbit.members.length >= 2) {
+      ids = ui.liveOrbit.members.slice();
+    } else {
+      ids = Array.from(ui.selectedInstances);
+    }
+    var entries = [];
+    for (var i = 0; i < ids.length; i++) {
+      var inst = findInstance(ids[i]);
+      if (!inst) continue;
+      var tile = R.tileById(state, inst.tileId);
+      if (!tile || !tile.loops || !tile.loops.length) continue;
+      var loops = tile.loops.map(function (loop) {
+        return T.transformLoop(loop, inst, state.n);
+      });
+      entries.push({ inst: inst, tile: tile, loops: loops });
+    }
+    if (entries.length < 2) {
+      updateHint('Select at least 2 placed tiles first');
+      return;
+    }
+
+    // Overall bounding box + padded clip rect
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    var segs = [];
+    var bridgeXs = [];
+    entries.forEach(function (ent) {
+      ent.loops.forEach(function (wl) {
+        if (wl.length < 3) return;
+        var lbb = geo.polygonBBox(wl);
+        if (lbb.minX < minX) minX = lbb.minX;
+        if (lbb.minY < minY) minY = lbb.minY;
+        if (lbb.maxX > maxX) maxX = lbb.maxX;
+        if (lbb.maxY > maxY) maxY = lbb.maxY;
+        bridgeXs.push((lbb.minX + lbb.maxX) / 2);
+        for (var k = 0; k < wl.length; k++) {
+          segs.push({ a: wl[k], b: wl[(k + 1) % wl.length] });
+        }
+      });
+    });
+    if (!isFinite(minX)) return;
+    var margin = Math.max(0.5, 0.2 * Math.max(maxX - minX, maxY - minY));
+    var rect = {
+      minX: minX - margin, minY: minY - margin,
+      maxX: maxX + margin, maxY: maxY + margin
+    };
+    // Close outer rect
+    segs.push({ a: { x: rect.minX, y: rect.minY }, b: { x: rect.maxX, y: rect.minY } });
+    segs.push({ a: { x: rect.maxX, y: rect.minY }, b: { x: rect.maxX, y: rect.maxY } });
+    segs.push({ a: { x: rect.maxX, y: rect.maxY }, b: { x: rect.minX, y: rect.maxY } });
+    segs.push({ a: { x: rect.minX, y: rect.maxY }, b: { x: rect.minX, y: rect.minY } });
+    // Vertical bridge lines through each loop's mid-x guarantee every
+    // nested/disjoint hole connects to its enclosing boundary in the
+    // planar graph; boundaryLoops cancels shared edges automatically.
+    bridgeXs.sort(function (a, b) { return a - b; });
+    var uniqX = [];
+    for (var bx = 0; bx < bridgeXs.length; bx++) {
+      if (!uniqX.length || bridgeXs[bx] - uniqX[uniqX.length - 1] > 1e-5) {
+        uniqX.push(bridgeXs[bx]);
+      }
+    }
+    uniqX.forEach(function (xm) {
+      segs.push({ a: { x: xm, y: rect.minY }, b: { x: xm, y: rect.maxY } });
+    });
+
+    var arr = geo.computeSegmentArrangement(segs, rect);
+    var kept = new Set();
+    var removedCount = 0;
+    for (var fi = 0; fi < arr.faces.length; fi++) {
+      var pt = geo.interiorPoint(arr.faces[fi].pts);
+      if (!pt) continue;
+      if (op === 'union') {
+        for (var j = 0; j < entries.length; j++) {
+          if (pointInTileLoops(entries[j].loops, pt.x, pt.y)) {
+            kept.add(fi);
+            break;
+          }
+        }
+      } else {
+        if (!pointInTileLoops(entries[0].loops, pt.x, pt.y)) continue;
+        var cut = false;
+        for (var j2 = 1; j2 < entries.length; j2++) {
+          if (pointInTileLoops(entries[j2].loops, pt.x, pt.y)) {
+            cut = true;
+            break;
+          }
+        }
+        if (cut) removedCount++;
+        else kept.add(fi);
+      }
+    }
+
+    if (op === 'subtract' && removedCount === 0) {
+      updateHint('Cutter tiles don’t overlap the base tile “' + entries[0].tile.name + '”');
+      return;
+    }
+    if (!kept.size) {
+      updateHint(op === 'subtract'
+        ? 'Nothing left after subtracting — click the base tile first, then Shift+click the cutter'
+        : 'Selected tiles produced no closed outline');
+      return;
+    }
+
+    var newTile = T.createTile(arr.faces, kept, arr.verts, state.centers);
+    if (!newTile) {
+      updateHint('Selected tiles produced no closed outline');
+      return;
+    }
+    newTile.color = entries[0].tile.color;
+
+    var match = T.findShapeMatch(state.tiles, newTile.loops, shapeCloseEps());
+    if (match.exact) {
+      if (ui.armedTileId !== match.exact.id) armTile(match.exact.id);
+      updateHint('Same shape as “' + match.exact.name + '” — already in the library, that one is armed');
+      return;
+    }
+    state.tiles.push(newTile);
+    refreshTileList();
+    saveSoon();
+    var verb = op === 'union'
+      ? 'Merged ' + entries.length + ' tiles into “' + newTile.name + '”'
+      : 'Subtracted into new tile “' + newTile.name + '”';
+    updateHint(match.close
+      ? verb + ' — note: ' + match.close.dist.toFixed(3) + ' from “' + match.close.tile.name + '”'
+      : verb + ' — added to the library');
+  }
+
   function updateSelInstUI() {
     var k = ui.selectedInstances.size;
     updatePetalsUI();
     syncCenterRows();
-    if (ui.symSelected && state.symmetry) {
+    var canMerge = false, canSubtract = false;
+    if (el.subtractTiles) {
+      el.subtractTiles.title = 'Subtract the other selected tiles from the first-selected tile into a new library tile';
+    }
+    if (ui.liveOrbit && state.symmetry) {
+      var nOrb = ui.liveOrbit.members.length;
+      var kindLbl = ui.liveOrbit.kind === 'tile' ? (nOrb === 1 ? 'TILE' : 'TILES')
+        : ui.liveOrbit.kind === 'line' ? (nOrb === 1 ? 'LINE' : 'LINES')
+        : (nOrb === 1 ? 'STARBURST' : 'STARBURSTS');
+      canMerge = ui.liveOrbit.kind === 'tile' && nOrb >= 2;
+      el.selInst.textContent = nOrb + ' SYMMETRIC ' + kindLbl + ' LIVE (' + symLabel() +
+        ') · DRAG · R ROTATE · F FLIP' + (canMerge ? ' · MERGE INTO TILE' : '') + ' · DEL REMOVES ALL · ESC LOCKS IN';
+      el.deleteInstance.disabled = false;
+      el.deleteInstance.textContent = 'Delete ' + nOrb + ' symmetric ' + kindLbl.toLowerCase();
+    } else if (ui.symSelected && state.symmetry) {
       el.selInst.textContent = 'SYMMETRY ' + symLabel() +
         ' SELECTED · DRAG TO MOVE · R ALIGN · F C/D · B IN PETALS BOX · DEL REMOVES';
       el.deleteInstance.disabled = false;
@@ -1410,11 +1848,22 @@ window.ZW = window.ZW || {};
       var inst = findInstance(id);
       var tile = inst && R.tileById(state, inst.tileId);
       el.selInst.textContent = (tile ? tile.name.toUpperCase() : 'TILE') +
-        ' SELECTED · DRAG TO MOVE · R ROTATE · F REFLECT';
+        ' SELECTED · DRAG TO MOVE · R ROTATE · F REFLECT · SHIFT+CLICK ANOTHER TO MERGE/SUBTRACT';
       el.deleteInstance.disabled = false;
       el.deleteInstance.textContent = 'Delete selected tile';
     } else if (k > 1) {
-      el.selInst.textContent = k + ' TILES SELECTED · DRAG TO MOVE · R/F · CTRL+C/V COPY/PASTE';
+      canMerge = true;
+      canSubtract = true;
+      var firstId = ui.selectedInstances.values().next().value;
+      var baseInst = findInstance(firstId);
+      var baseTile = baseInst && R.tileById(state, baseInst.tileId);
+      var baseName = baseTile ? baseTile.name : 'first tile';
+      if (el.subtractTiles) {
+        el.subtractTiles.title = 'Subtract the other ' + (k - 1) +
+          (k - 1 === 1 ? ' tile' : ' tiles') + ' from “' + baseName + '” (first selected) into a new library tile';
+      }
+      el.selInst.textContent = k + ' TILES SELECTED (BASE: ' + baseName.toUpperCase() +
+        ') · MERGE OR SUBTRACT INTO NEW TILE · DRAG · R/F';
       el.deleteInstance.disabled = false;
       el.deleteInstance.textContent = 'Delete ' + k + ' tiles';
     } else {
@@ -1422,6 +1871,8 @@ window.ZW = window.ZW || {};
       el.deleteInstance.disabled = true;
       el.deleteInstance.textContent = 'Delete selected tile';
     }
+    if (el.mergeTiles) el.mergeTiles.disabled = !canMerge;
+    if (el.subtractTiles) el.subtractTiles.disabled = !canSubtract;
   }
 
   /* ---------------- symmetry stamping (C_b / D_b) ------------ */
@@ -1479,6 +1930,269 @@ window.ZW = window.ZW || {};
       if (s.kind === 'D') push(rotAboutSym(mirrorOverSym(g, s), s, k * step));
     }
     return out;
+  }
+
+  // Two infinite lines in normal form {nx, ny, c} coincide iff their
+  // normals are parallel (same or opposite sign) with matching offset.
+  function sameInfiniteLine(l1, l2) {
+    var dot = l1.nx * l2.nx + l1.ny * l2.ny;
+    if (dot > 1 - 1e-10) return Math.abs(l1.c - l2.c) < 1e-5;
+    if (dot < -1 + 1e-10) return Math.abs(l1.c + l2.c) < 1e-5;
+    return false;
+  }
+
+  // Distinct symmetric copies of a line extra under state.symmetry,
+  // collapsing coincident infinite lines (e.g. a line on a mirror axis).
+  function symmetryLineCopies(g) {
+    var s = state.symmetry;
+    if (!s) return [g];
+    var out = [], lines = [];
+    function push(cp) {
+      var cand = { type: 'line', x: cp.x, y: cp.y, rot: cp.rot };
+      var ln = lineExtraLine(cand);
+      for (var i = 0; i < lines.length; i++) {
+        if (sameInfiniteLine(lines[i], ln)) return;
+      }
+      lines.push(ln);
+      out.push(cand);
+    }
+    var step = 2 * state.n / s.b;
+    for (var k = 0; k < s.b; k++) {
+      push(rotAboutSym(g, s, k * step));
+      if (s.kind === 'D') push(rotAboutSym(mirrorOverSym(g, s), s, k * step));
+    }
+    return out;
+  }
+
+  // Two starburst centres coincide iff they share position, petal count,
+  // and normalized rotation (period 1 in petal-step units).
+  function sameStarburst(a, b) {
+    if ((a.petals || state.n) !== (b.petals || state.n)) return false;
+    if (Math.hypot(a.x - b.x, a.y - b.y) > 1e-5) return false;
+    var ra = normCenterRot(a.rot || 0), rb = normCenterRot(b.rot || 0);
+    var dr = Math.abs(ra - rb);
+    if (dr > 0.5) dr = 1 - dr;
+    return dr < 1e-5;
+  }
+
+  // Distinct symmetric copies of a starburst centre under state.symmetry.
+  // Because starburstLines() steps by π/p (p = petals || n), physical
+  // rotations by 2πk/b add 2pk/b in p-petal rot units, and reflection
+  // across φ = s.rot·π/n maps rot → 2·s.rot·p/n − rot.
+  function symmetryCenterCopies(c) {
+    var p = c.petals || state.n;
+    var baseRot = normCenterRot(c.rot || 0);
+    var s = state.symmetry;
+    if (!s) return [{ x: c.x, y: c.y, rot: baseRot, petals: p }];
+    var out = [];
+    function push(cand) {
+      for (var i = 0; i < out.length; i++) {
+        if (sameStarburst(out[i], cand)) return;
+      }
+      out.push(cand);
+    }
+    var dx = c.x - s.x, dy = c.y - s.y;
+    var mdx = 0, mdy = 0, mrot = 0;
+    if (s.kind === 'D') {
+      var phi = (s.rot || 0) * Math.PI / state.n;
+      var mc = Math.cos(phi), ms = Math.sin(phi);
+      var u = mc * dx + ms * dy;
+      var v = -ms * dx + mc * dy;
+      mdx = mc * u + ms * v;
+      mdy = ms * u - mc * v;
+      mrot = normCenterRot(2 * (s.rot || 0) * p / state.n - baseRot);
+    }
+    for (var k = 0; k < s.b; k++) {
+      var ang = k * 2 * Math.PI / s.b;
+      var co = Math.cos(ang), si = Math.sin(ang);
+      var dRot = k * 2 * p / s.b;
+      push({
+        x: s.x + co * dx - si * dy,
+        y: s.y + si * dx + co * dy,
+        rot: normCenterRot(baseRot + dRot),
+        petals: p
+      });
+      if (s.kind === 'D') {
+        push({
+          x: s.x + co * mdx - si * mdy,
+          y: s.y + si * mdx + co * mdy,
+          rot: normCenterRot(mrot + dRot),
+          petals: p
+        });
+      }
+    }
+    return out;
+  }
+
+  function symmetryExtraCopies(g) {
+    if (g.type === 'starburst') {
+      return symmetryCenterCopies(g).map(function (cp) {
+        return { type: 'starburst', x: cp.x, y: cp.y, rot: cp.rot, petals: cp.petals };
+      });
+    }
+    return symmetryLineCopies(g);
+  }
+
+  /* ---------------- live symmetric orbit ---------------------- */
+
+  function clearLiveOrbit() {
+    ui.liveOrbit = null;
+  }
+
+  function liveOrbitHas(kind, item) {
+    return !!(ui.liveOrbit && ui.liveOrbit.kind === kind &&
+      ui.liveOrbit.members.indexOf(item) !== -1);
+  }
+
+  function liveOrbitExcludedInstances(baseSet) {
+    if (!ui.liveOrbit || ui.liveOrbit.kind !== 'tile') return baseSet;
+    var s = new Set(baseSet || []);
+    ui.liveOrbit.members.forEach(function (id) { s.add(id); });
+    return s;
+  }
+
+  function liveOrbitExcludedExtras(baseId) {
+    if (!ui.liveOrbit || ui.liveOrbit.kind !== 'line') return baseId;
+    var s = new Set(ui.liveOrbit.members);
+    if (baseId) s.add(baseId);
+    return s;
+  }
+
+  // Recompute all symmetric partner copies in ui.liveOrbit from its
+  // primary member, reusing existing partner objects in-place and adding
+  // or removing partners smoothly if the primary crosses a mirror axis.
+  function syncLiveOrbit() {
+    var orb = ui.liveOrbit;
+    if (!orb || !state.symmetry) { ui.liveOrbit = null; return false; }
+
+    if (orb.kind === 'tile') {
+      var pInst = findInstance(orb.primary);
+      if (!pInst) { ui.liveOrbit = null; return false; }
+      var copies = symmetryCopies({
+        x: pInst.x, y: pInst.y, rot: pInst.rot, reflect: pInst.reflect
+      });
+      var sec = copies.slice(1);
+      var oldSecs = [];
+      orb.members.forEach(function (id) {
+        if (id === pInst.id) return;
+        var o = findInstance(id);
+        if (o) oldSecs.push(o);
+      });
+      var nextIds = [pInst.id];
+      for (var i = 0; i < sec.length; i++) {
+        if (i < oldSecs.length) {
+          oldSecs[i].x = sec[i].x;
+          oldSecs[i].y = sec[i].y;
+          oldSecs[i].rot = sec[i].rot;
+          oldSecs[i].reflect = sec[i].reflect;
+          nextIds.push(oldSecs[i].id);
+        } else {
+          var nid = 'inst-' + (nextInstance++);
+          state.instances.push({
+            id: nid, tileId: pInst.tileId,
+            x: sec[i].x, y: sec[i].y, rot: sec[i].rot, reflect: sec[i].reflect
+          });
+          nextIds.push(nid);
+        }
+      }
+      if (oldSecs.length > sec.length) {
+        var dropIds = new Set();
+        for (var j = sec.length; j < oldSecs.length; j++) dropIds.add(oldSecs[j].id);
+        state.instances = state.instances.filter(function (it) { return !dropIds.has(it.id); });
+      }
+      orb.members = nextIds;
+      invalidatePick();
+      return true;
+    }
+
+    if (orb.kind === 'line') {
+      var pEx = findExtra(orb.primary);
+      if (!pEx) { ui.liveOrbit = null; return false; }
+      var memberSet = new Set(orb.members);
+      var otherLines = [];
+      state.extras.forEach(function (ex) {
+        if (ex.type === 'line' && !memberSet.has(ex.id)) otherLines.push(lineExtraLine(ex));
+      });
+      var lCopies = symmetryLineCopies(pEx).slice(1).filter(function (cp) {
+        var ln = lineExtraLine(cp);
+        return !otherLines.some(function (ol) { return sameInfiniteLine(ol, ln); });
+      });
+      var oldEx = [];
+      orb.members.forEach(function (id) {
+        if (id === pEx.id) return;
+        var o = findExtra(id);
+        if (o) oldEx.push(o);
+      });
+      var nextExIds = [pEx.id];
+      for (var li = 0; li < lCopies.length; li++) {
+        if (li < oldEx.length) {
+          oldEx[li].x = lCopies[li].x;
+          oldEx[li].y = lCopies[li].y;
+          oldEx[li].rot = lCopies[li].rot || 0;
+          nextExIds.push(oldEx[li].id);
+        } else {
+          var eid = 'extra-' + (nextExtra++);
+          state.extras.push({
+            id: eid, type: 'line',
+            x: lCopies[li].x, y: lCopies[li].y, rot: lCopies[li].rot || 0
+          });
+          nextExIds.push(eid);
+        }
+      }
+      if (oldEx.length > lCopies.length) {
+        var dropEx = new Set();
+        for (var lj = lCopies.length; lj < oldEx.length; lj++) dropEx.add(oldEx[lj].id);
+        state.extras = state.extras.filter(function (ex) { return !dropEx.has(ex.id); });
+      }
+      orb.members = nextExIds;
+      rebuild();
+      return true;
+    }
+
+    if (orb.kind === 'starburst') {
+      var pC = orb.primary;
+      if (state.centers.indexOf(pC) === -1) { ui.liveOrbit = null; return false; }
+      var bp = pC.petals || state.n;
+      var cMemberSet = new Set(orb.members);
+      var otherCenters = state.centers.filter(function (c) { return !cMemberSet.has(c); });
+      var cCopies = symmetryCenterCopies(pC).slice(1).filter(function (cp) {
+        return !otherCenters.some(function (oc) { return sameStarburst(oc, cp); });
+      });
+      var oldCs = orb.members.filter(function (c) {
+        return c !== pC && state.centers.indexOf(c) !== -1;
+      });
+      var nextCs = [pC];
+      for (var ci = 0; ci < cCopies.length; ci++) {
+        if (ci < oldCs.length) {
+          oldCs[ci].x = cCopies[ci].x;
+          oldCs[ci].y = cCopies[ci].y;
+          if (cCopies[ci].rot) oldCs[ci].rot = cCopies[ci].rot; else delete oldCs[ci].rot;
+          if (bp !== state.n) oldCs[ci].petals = bp; else delete oldCs[ci].petals;
+          nextCs.push(oldCs[ci]);
+        } else {
+          var nc = { x: cCopies[ci].x, y: cCopies[ci].y };
+          if (cCopies[ci].rot) nc.rot = cCopies[ci].rot;
+          if (bp !== state.n) nc.petals = bp;
+          state.centers.push(nc);
+          nextCs.push(nc);
+        }
+      }
+      if (oldCs.length > cCopies.length) {
+        var dropCs = new Set();
+        for (var cj = cCopies.length; cj < oldCs.length; cj++) dropCs.add(oldCs[cj]);
+        state.centers = state.centers.filter(function (c) { return !dropCs.has(c); });
+      }
+      orb.members = nextCs;
+      var pIdx = state.centers.indexOf(pC);
+      if (ui.selectedCenter != null) ui.selectedCenter = pIdx;
+      if (ui.dragCenter != null) ui.dragCenter = pIdx;
+      touchCustom();
+      rebuild();
+      refreshCentersList();
+      return true;
+    }
+
+    return false;
   }
 
   /* ---------------- group actions --------------------------- */
@@ -1578,12 +2292,17 @@ window.ZW = window.ZW || {};
   // extras never pass through the arrangement, so these points are not
   // in state.verts — but they are exactly where a drawn tile's corners
   // want to land.
+  function isExcludedExtra(ex, excl) {
+    if (!excl) return false;
+    return excl instanceof Set ? excl.has(ex.id) : ex.id === excl;
+  }
+
   function extraCrossingTargets(excludeExtra) {
     var pts = [];
     if (!state.extras.length) return pts;
     var groups = [];
     state.extras.forEach(function (ex) {
-      if (excludeExtra && ex.id === excludeExtra) return;
+      if (isExcludedExtra(ex, excludeExtra)) return;
       groups.push(extraSegments(ex));
     });
     var skel = skeletonSegments();
@@ -1622,15 +2341,28 @@ window.ZW = window.ZW || {};
       }
       return false;
     });
-    // While a centre is being dragged its own lines move with it, so
-    // their crossings (including their concurrence at the centre itself,
-    // which would shadow every real target) are not snap targets — drop
-    // segments lying on any of that centre's lines.
-    if (excludeCenter != null && state.centers[excludeCenter]) {
-      var cc = state.centers[excludeCenter];
-      var clines = geo.starburstLines(cc.x, cc.y, cc.petals || state.n, cc.rot);
+    // While centre(s) or line(s) are being dragged their own lines move
+    // with them, so their crossings are not snap targets — drop segments
+    // lying on any excluded centre's or excluded line extra's lines.
+    var dropLines = [];
+    if (excludeCenter != null) {
+      var exclCs = Array.isArray(excludeCenter)
+        ? excludeCenter
+        : (state.centers[excludeCenter] ? [state.centers[excludeCenter]] : []);
+      exclCs.forEach(function (cc) {
+        if (cc) dropLines = dropLines.concat(geo.starburstLines(cc.x, cc.y, cc.petals || state.n, cc.rot));
+      });
+    }
+    if (excludeExtra) {
+      state.extras.forEach(function (ex) {
+        if (ex.type === 'line' && isExcludedExtra(ex, excludeExtra)) {
+          dropLines.push(lineExtraLine(ex));
+        }
+      });
+    }
+    if (dropLines.length) {
       segs = segs.filter(function (s) {
-        return !clines.some(function (L) {
+        return !dropLines.some(function (L) {
           return Math.abs(s.a.x * L.nx + s.a.y * L.ny - L.c) < 1e-7 &&
                  Math.abs(s.b.x * L.nx + s.b.y * L.ny - L.c) < 1e-7;
         });
@@ -1655,7 +2387,7 @@ window.ZW = window.ZW || {};
     if (state.verts) targets = targets.concat(state.verts);
     targets = targets.concat(extraCrossingTargets(excludeExtra));
     state.extras.forEach(function (ex) {
-      if (excludeExtra && ex.id === excludeExtra) return;
+      if (isExcludedExtra(ex, excludeExtra)) return;
       targets.push({ x: ex.x, y: ex.y });
     });
     state.instances.forEach(function (other) {
@@ -1716,7 +2448,7 @@ window.ZW = window.ZW || {};
       if (ot) segs = segs.concat(instanceEdgesWorld(ot, other));
     });
     state.extras.forEach(function (ex) {
-      if (excludeExtra && ex.id === excludeExtra) return;
+      if (isExcludedExtra(ex, excludeExtra)) return;
       segs = segs.concat(extraSegments(ex));
     });
     return segs;
@@ -1815,11 +2547,12 @@ window.ZW = window.ZW || {};
   // centres, tile-included centres) and every intersection near the
   // point first, then the skeleton / lines.
   function pointSnapDelta(p) {
-    var exclExtra = ui.dragExtra ? ui.dragExtra.id : null;
-    var targets = collectTargetVertices(ui.selectedInstances, exclExtra)
-      .concat(crossingTargetsNear([p], ui.selectedInstances, exclExtra));
+    var exclInst = liveOrbitExcludedInstances(ui.selectedInstances);
+    var exclExtra = ui.dragExtra ? liveOrbitExcludedExtras(ui.dragExtra.id) : null;
+    var targets = collectTargetVertices(exclInst, exclExtra)
+      .concat(crossingTargetsNear([p], exclInst, exclExtra));
     return vertexSnapDelta([p], targets) ||
-           lineSnapDelta([p], collectTargetLines(ui.selectedInstances, exclExtra));
+           lineSnapDelta([p], collectTargetLines(exclInst, exclExtra));
   }
 
   // Snap for a dragged tile: grabbed-vertex drags snap only that vertex;
@@ -1827,7 +2560,7 @@ window.ZW = window.ZW || {};
   function computeSnapDelta(inst, grabPoint) {
     var tile = R.tileById(state, inst.tileId);
     if (!tile) return null;
-    var excl = ui.selectedInstances;
+    var excl = liveOrbitExcludedInstances(ui.selectedInstances);
     if (grabPoint) return pointSnapDelta(grabPoint);
     var verts = instanceVertices(tile, inst);
     var targets = collectTargetVertices(excl).concat(crossingTargetsNear(verts, excl));
@@ -1916,12 +2649,14 @@ window.ZW = window.ZW || {};
         // starburst by it), a tile, a line extra, a river band, then
         // empty space starts a marquee
         if (symAt(w)) {
+          clearLiveOrbit();
           ui.symSelected = true;
           ui.selectedCenter = null;
           ui.selectedInstances = new Set();
           ui.selectedExtra = null;
           ui.dragSym = { startX: w.x, startY: w.y, ox: state.symmetry.x, oy: state.symmetry.y };
           updateSelInstUI();
+          updateHint();
           requestDraw();
           return;
         }
@@ -1931,41 +2666,60 @@ window.ZW = window.ZW || {};
         ui.selectedCenter = null;
         var ci = centerAt(p.sx, p.sy);
         if (ci != null) {
+          var hitC = state.centers[ci];
+          if (liveOrbitHas('starburst', hitC)) ui.liveOrbit.primary = hitC;
+          else clearLiveOrbit();
           ui.selectedCenter = ci;
           ui.selectedInstances = new Set();
           ui.selectedExtra = null;
           ui.selectedRiver = null;
           ui.dragCenter = ci;
           ui.dragGrab = { x: 0, y: 0 };
-          ui.centerSnapTargets = buildCenterSnapTargets(ci);
+          ui.centerSnapTargets = buildCenterSnapTargets(
+            ui.liveOrbit && ui.liveOrbit.kind === 'starburst' ? new Set(ui.liveOrbit.members) : ci
+          );
           updateSelInstUI();
+          updateHint();
           requestDraw();
         } else {
           var cg = crossingAt(p.sx, p.sy);
           if (cg) {
             var gc = state.centers[cg.index];
+            if (liveOrbitHas('starburst', gc)) ui.liveOrbit.primary = gc;
+            else clearLiveOrbit();
             ui.selectedCenter = cg.index;
             ui.selectedInstances = new Set();
             ui.selectedExtra = null;
             ui.selectedRiver = null;
             ui.dragCenter = cg.index;
             ui.dragGrab = { x: cg.point.x - gc.x, y: cg.point.y - gc.y };
-            ui.centerSnapTargets = buildCenterSnapTargets(cg.index);
+            ui.centerSnapTargets = buildCenterSnapTargets(
+              ui.liveOrbit && ui.liveOrbit.kind === 'starburst' ? new Set(ui.liveOrbit.members) : cg.index
+            );
             updateSelInstUI();
+            updateHint();
             requestDraw();
           } else {
             var inst = instanceAt(w);
             if (inst) {
               if (ev.shiftKey) {
+                clearLiveOrbit();
                 // shift-click adds / removes from the group, no drag
                 if (ui.selectedInstances.has(inst.id)) ui.selectedInstances.delete(inst.id);
                 else ui.selectedInstances.add(inst.id);
                 ui.selectedExtra = null;
                 updateSelInstUI();
+                updateHint();
                 requestDraw();
               } else {
-                if (!ui.selectedInstances.has(inst.id)) {
+                if (liveOrbitHas('tile', inst.id)) {
+                  ui.liveOrbit.primary = inst.id;
                   ui.selectedInstances = new Set([inst.id]);
+                } else {
+                  clearLiveOrbit();
+                  if (!ui.selectedInstances.has(inst.id)) {
+                    ui.selectedInstances = new Set([inst.id]);
+                  }
                 }
                 ui.selectedExtra = null;
                 var tile0 = R.tileById(state, inst.tileId);
@@ -1977,17 +2731,25 @@ window.ZW = window.ZW || {};
                   origins: origins, vertex: gv
                 };
                 updateSelInstUI();
+                updateHint();
                 requestDraw();
               }
             } else {
               var ex0 = extraAt(w);
               if (ex0) {
+                if (!ev.shiftKey && liveOrbitHas('line', ex0.id)) {
+                  ui.liveOrbit.primary = ex0.id;
+                } else {
+                  clearLiveOrbit();
+                }
                 ui.selectedExtra = ex0.id;
                 if (!ev.shiftKey) ui.selectedInstances = new Set();
                 ui.dragExtra = { id: ex0.id, startX: w.x, startY: w.y, ox: ex0.x, oy: ex0.y };
                 updateSelInstUI();
+                updateHint();
                 requestDraw();
               } else {
+                clearLiveOrbit();
                 var rvc = riverAt(w);          // a river band grabs the click before the marquee
                 if (rvc) {
                   ui.selectedRiver = rvc.id;
@@ -2003,6 +2765,7 @@ window.ZW = window.ZW || {};
                   }
                   ui.marquee = { x0: p.sx, y0: p.sy, x1: p.sx, y1: p.sy, additive: ev.shiftKey };
                   updateSelInstUI();
+                  updateHint();
                   requestDraw();
                 }
               }
@@ -2040,11 +2803,11 @@ window.ZW = window.ZW || {};
         if (ui.centerSnapTargets) ui.centerSnapTargets.forEach(scanTargets);
         // live: every STATIC intersection near the cursor — tile×tile,
         // skeleton×tile edge (line extras and other centres included),
-        // extra×tile edge. The dragged centre's own lines are excluded
-        // (they move with it); the precomputed list above holds the
-        // remaining static targets, so nothing here can be a no-op
-        // self-target at the centre
-        crossingTargetsNear([w], null, null, ui.dragCenter).forEach(scanTargets);
+        // extra×tile edge. The dragged centre's own lines (and live-orbit
+        // partner centres' lines) are excluded so nothing self-snaps.
+        var exclC = (ui.liveOrbit && ui.liveOrbit.kind === 'starburst')
+          ? ui.liveOrbit.members : ui.dragCenter;
+        crossingTargetsNear([w], null, null, exclC).forEach(scanTargets);
       }
       if (snapped) {
         c.x = snapped.x - grab.x;
@@ -2054,10 +2817,15 @@ window.ZW = window.ZW || {};
         c.y = Math.round((w.y - grab.y) * 1000) / 1000;
       }
       if (snapped !== ui.centerSnap) { ui.centerSnap = snapped; }
-      touchCustom();
-      rebuild();           // live: re-cut the arrangement while dragging
-      refreshCentersList();
-      saveSoon();
+      if (liveOrbitHas('starburst', c)) {
+        syncLiveOrbit();
+        updateSelInstUI();
+      } else {
+        touchCustom();
+        rebuild();           // live: re-cut the arrangement while dragging
+        refreshCentersList();
+      }
+      saveSoon(true);
       return;
     }
     if (ui.dragInstance) {
@@ -2082,6 +2850,10 @@ window.ZW = window.ZW || {};
             o.y = d0.origins[oid].y + cand.dy;
           }
         });
+        if (liveOrbitHas('tile', d0.id)) {
+          syncLiveOrbit();
+          updateSelInstUI();
+        }
         requestDraw();
       }
       return;
@@ -2095,8 +2867,14 @@ window.ZW = window.ZW || {};
           var sd2 = pointSnapDelta({ x: exd.x, y: exd.y });
           if (sd2) { exd.x += sd2.dx; exd.y += sd2.dy; }
         }
-        if (exd.type === 'line') rebuild();   // the line re-cuts the arrangement
-        else requestDraw();
+        if (liveOrbitHas('line', exd.id)) {
+          syncLiveOrbit();
+          updateSelInstUI();
+        } else if (exd.type === 'line') {
+          rebuild();   // the line re-cuts the arrangement
+        } else {
+          requestDraw();
+        }
       }
       return;
     }
@@ -2154,7 +2932,12 @@ window.ZW = window.ZW || {};
     }
     if (state.mode === 'pick') {
       var fi = faceAt(w);
-      if (fi !== ui.hoverFace) { ui.hoverFace = fi; requestDraw(); }
+      var hfs = fi != null ? symmetryFacesFor(fi, ev.altKey) : null;
+      var sameHover = (fi === ui.hoverFace) &&
+        ((!hfs && !ui.hoverFaces) ||
+         (hfs && ui.hoverFaces && hfs.length === ui.hoverFaces.length &&
+          hfs.every(function (v, idx) { return v === ui.hoverFaces[idx]; })));
+      if (!sameHover) { ui.hoverFace = fi; ui.hoverFaces = hfs; requestDraw(); }
       canvas.style.cursor = fi != null ? 'pointer' : 'crosshair';
     } else {
       if (ui.addCenterArmed) {
@@ -2167,6 +2950,9 @@ window.ZW = window.ZW || {};
         if (!ui.addCenterGhost ||
             Math.hypot(ui.addCenterGhost.x - gp2.x, ui.addCenterGhost.y - gp2.y) > 1e-12) {
           ui.addCenterGhost = gp2;
+          ui.addCenterGhostCopies = symmetryCenterCopies({
+            x: gp2.x, y: gp2.y, rot: 0, petals: pendingPetals()
+          });
           requestDraw();
         }
         canvas.style.cursor = 'copy';
@@ -2223,9 +3009,11 @@ window.ZW = window.ZW || {};
       }
       ui.ghostExtra = { type: ui.armedExtra, x: gp.x, y: gp.y,
         rot: ui.armedExtraRot, petals: pendingPetals() };
+      ui.ghostExtraCopies = symmetryExtraCopies(ui.ghostExtra);
       requestDraw();
     } else if (ui.ghostExtra) {
       ui.ghostExtra = null;
+      ui.ghostExtraCopies = null;
       requestDraw();
     }
     if (ui.drawing && state.mode === 'design') {
@@ -2251,6 +3039,7 @@ window.ZW = window.ZW || {};
       ui.centerSnap = null;
       ui.centerSnapTargets = null;
       rebuild();
+      saveSoon();
       return;
     }
     if (ui.dragInstance) {
@@ -2292,20 +3081,53 @@ window.ZW = window.ZW || {};
 
     if (state.mode === 'pick') {
       var fi = faceAt(w);
-      if (fi != null) toggleFace(fi);
+      if (fi != null) toggleFace(fi, ev.altKey);
     } else {
       if (ui.riverArmed) riverClick(w);
       else if (ui.spacingPick) spacingPickClick(p);
       else if (ui.addCenterArmed) {
         var at = ui.addCenterGhost || w;
-        var c = { x: Math.round(at.x * 1000) / 1000, y: Math.round(at.y * 1000) / 1000 };
         var bp = pendingPetals();
-        if (bp !== state.n) c.petals = bp;
-        state.centers.push(c);
-        touchCustom();
-        rebuild();
-        refreshCentersList();
-        saveSoon();
+        var baseC = {
+          x: state.symmetry ? at.x : Math.round(at.x * 1000) / 1000,
+          y: state.symmetry ? at.y : Math.round(at.y * 1000) / 1000,
+          rot: 0,
+          petals: bp
+        };
+        var cCopies = symmetryCenterCopies(baseC);
+        var createdRefs = [];
+        cCopies.forEach(function (cp) {
+          var dup = state.centers.some(function (ex) { return sameStarburst(ex, cp); });
+          if (dup) return;
+          var c = { x: cp.x, y: cp.y };
+          if (cp.rot) c.rot = cp.rot;
+          if (bp !== state.n) c.petals = bp;
+          state.centers.push(c);
+          createdRefs.push(c);
+        });
+        if (createdRefs.length) {
+          if (state.symmetry) {
+            ui.liveOrbit = { kind: 'starburst', primary: createdRefs[0], members: createdRefs };
+            ui.addCenterArmed = false;
+            ui.addCenterGhost = null;
+            ui.addCenterGhostCopies = null;
+            el.addCenter.setAttribute('aria-pressed', 'false');
+            ui.selectedCenter = state.centers.indexOf(createdRefs[0]);
+            ui.selectedInstances = new Set();
+            ui.selectedExtra = null;
+            ui.selectedRiver = null;
+            ui.symSelected = false;
+          }
+          touchCustom();
+          rebuild();
+          refreshCentersList();
+          updateSelInstUI();
+          if (state.symmetry) {
+            updateHint(createdRefs.length + (createdRefs.length === 1 ? ' starburst' : ' symmetric starbursts') +
+              ' live (' + symLabel() + ') — drag to position · R rotate · F flip · Esc locks in');
+          }
+          saveSoon();
+        }
       }
       else if (ui.drawing) drawingClick(p);
       else if (ui.symArmed) placeSymmetry(w);
@@ -2316,10 +3138,15 @@ window.ZW = window.ZW || {};
 
   canvas.addEventListener('pointerleave', function () {
     ui.hoverFace = null;
+    ui.hoverFaces = null;
     ui.hoverCenter = null;
     ui.hoverCrossing = null;
     ui.ghost = null;
+    ui.ghostCopies = null;
+    ui.ghostExtra = null;
+    ui.ghostExtraCopies = null;
     ui.addCenterGhost = null;
+    ui.addCenterGhostCopies = null;
     el.readout.textContent = '—';
     requestDraw();
   });
@@ -2377,15 +3204,31 @@ window.ZW = window.ZW || {};
         el.drawTile.setAttribute('aria-pressed', 'false');
         updateHint();
       }
-      else if (ui.armedTileId) { ui.armedTileId = null; ui.ghost = null; refreshTileList(); updateHint(); }
+      else if (ui.armedTileId) { ui.armedTileId = null; ui.ghost = null; ui.ghostCopies = null; refreshTileList(); updateHint(); }
       else if (ui.armedExtra) {
         ui.armedExtra = null;
         ui.ghostExtra = null;
-        el.addLine.setAttribute('aria-pressed', 'false');
+        ui.ghostExtraCopies = null;
+        setExtraButtonsPressed();
+        updateHint();
+      }
+      else if (ui.addCenterArmed) {
+        ui.addCenterArmed = false;
+        ui.addCenterGhost = null;
+        ui.addCenterGhostCopies = null;
+        el.addCenter.setAttribute('aria-pressed', 'false');
         updateHint();
       }
       else if (ui.symArmed) { armSymmetry(); }
       else if (ui.symSelected) { ui.symSelected = false; updateSelInstUI(); }
+      else if (ui.liveOrbit) {
+        clearLiveOrbit();
+        ui.selectedInstances = new Set();
+        ui.selectedExtra = null;
+        ui.selectedCenter = null;
+        updateSelInstUI();
+        updateHint('Symmetric copies locked in');
+      }
       else if (ui.river && ui.river.pts.length) {
         ui.river = { pts: [], cand: null };
         updateHint();
@@ -2407,6 +3250,14 @@ window.ZW = window.ZW || {};
       requestDraw();
     }
     else if (ev.key === 'Enter') { if (ui.drawing) finishDrawing(); }
+    else if ((ev.key === 'z' || ev.key === 'Z') && (ev.ctrlKey || ev.metaKey)) {
+      ev.preventDefault();
+      if (ev.shiftKey) redo(); else undo();
+    }
+    else if ((ev.key === 'y' || ev.key === 'Y') && (ev.ctrlKey || ev.metaKey)) {
+      ev.preventDefault();
+      redo();
+    }
     else if ((ev.key === 'c' || ev.key === 'C') && (ev.ctrlKey || ev.metaKey)) {
       if (ui.selectedInstances.size) { copySelection(); ev.preventDefault(); }
     }
@@ -2500,6 +3351,7 @@ window.ZW = window.ZW || {};
       state.rivers = [];
       state.symmetry = null;
       state.preset = null;
+      clearLiveOrbit();
       ui.symSelected = false;
       ui.symArmed = false;
       el.addSymmetry.setAttribute('aria-pressed', 'false');
@@ -2509,22 +3361,29 @@ window.ZW = window.ZW || {};
       ui.selectedRiver = null;
       ui.armedTileId = null;
       ui.ghost = null;
+      ui.ghostCopies = null;
       ui.armedExtra = null;
       ui.ghostExtra = null;
+      ui.ghostExtraCopies = null;
+      ui.addCenterArmed = false;
+      ui.addCenterGhost = null;
+      ui.addCenterGhostCopies = null;
       ui.drawing = null;
       ui.river = null;
       ui.riverArmed = false;
+      el.addCenter.setAttribute('aria-pressed', 'false');
       el.drawRiver.setAttribute('aria-pressed', 'false');
       el.drawTile.setAttribute('aria-pressed', 'false');
-      el.addLine.setAttribute('aria-pressed', 'false');
+      setExtraButtonsPressed();
       state.spacing = geo.defaultSpacing(n);
       el.spacing.value = state.spacing;
       el.spacingNum.value = round5(state.spacing);
-      applyPreset('rhombus-1');     // the fresh-sheet default arrangement
+      applyPreset('rhombus-1', true); // the fresh-sheet default arrangement
       refreshTileList();
       updateSelInstUI();
       updateHint('Fresh sheet at n=' + n + ' — default arrangement, default spacing');
     } else {
+      clearLiveOrbit();
       rebuild();
       updateHint('n=' + n + ' — the existing work is kept (tiles made for another n may not mate)');
     }
@@ -2536,16 +3395,19 @@ window.ZW = window.ZW || {};
   $('n-down').addEventListener('click', function () { setN(state.n - 1); });
   $('n-up').addEventListener('click', function () { setN(state.n + 1); });
 
-  function setSpacing(a, fromPresetKeep) {
+  function setSpacing(a, fromPresetKeep, skipHistory) {
     a = Math.min(20, Math.max(0.1, a));
     state.spacing = a;
     el.spacing.value = a;
     el.spacingNum.value = round5(a);
-    if (state.preset && !fromPresetKeep) applyPreset(state.preset);
+    if (state.preset && !fromPresetKeep) applyPreset(state.preset, skipHistory);
     else rebuild();
-    saveSoon();
+    saveSoon(skipHistory);
   }
-  el.spacing.addEventListener('input', function () { setSpacing(parseFloat(el.spacing.value)); });
+  el.spacing.addEventListener('input', function () {
+    setSpacing(parseFloat(el.spacing.value), false, true);
+  });
+  el.spacing.addEventListener('change', function () { commitHistory(); });
   el.spacingNum.addEventListener('change', function () {
     var v = parseFloat(el.spacingNum.value);
     if (isFinite(v)) setSpacing(v);
@@ -2554,28 +3416,50 @@ window.ZW = window.ZW || {};
     setSpacing(geo.defaultSpacing(state.n));
   });
 
-  el.addCenter.addEventListener('click', function () {
+  function toggleAddCenter() {
+    clearLiveOrbit();
     ui.addCenterArmed = !ui.addCenterArmed;
-    if (!ui.addCenterArmed) ui.addCenterGhost = null;
+    if (!ui.addCenterArmed) {
+      ui.addCenterGhost = null;
+      ui.addCenterGhostCopies = null;
+    }
     el.addCenter.setAttribute('aria-pressed', String(ui.addCenterArmed));
     if (ui.addCenterArmed) {
       if (ui.riverArmed) armRiver();
       ui.spacingPick = null;
       el.pickSpacing.setAttribute('aria-pressed', 'false');
+      ui.armedTileId = null;
+      ui.ghost = null;
+      ui.ghostCopies = null;
+      ui.armedExtra = null;
+      ui.ghostExtra = null;
+      ui.ghostExtraCopies = null;
+      ui.symArmed = false;
+      ui.drawing = null;
+      el.addSymmetry.setAttribute('aria-pressed', 'false');
+      setExtraButtonsPressed();
+      el.drawTile.setAttribute('aria-pressed', 'false');
+      refreshTileList();
     }
+    updateSelInstUI();
     updateHint();
     requestDraw();
-  });
+  }
+
+  el.addCenter.addEventListener('click', toggleAddCenter);
 
   el.pickSpacing.addEventListener('click', function () {
+    clearLiveOrbit();
     ui.spacingPick = ui.spacingPick ? null : { first: null, cursor: null };
     el.pickSpacing.setAttribute('aria-pressed', String(!!ui.spacingPick));
     if (ui.spacingPick) {
       if (ui.riverArmed) armRiver();
       ui.addCenterArmed = false;
       ui.addCenterGhost = null;
+      ui.addCenterGhostCopies = null;
       el.addCenter.setAttribute('aria-pressed', 'false');
     }
+    updateSelInstUI();
     updateHint();
     requestDraw();
   });
@@ -2583,11 +3467,13 @@ window.ZW = window.ZW || {};
   el.drawRiver.addEventListener('click', armRiver);
 
   $('clear-centers').addEventListener('click', function () {
+    clearLiveOrbit();
     state.centers = [];
     ui.selectedCenter = null;
     touchCustom();
     rebuild();
     refreshCentersList();
+    updateSelInstUI();
     saveSoon();
   });
 
@@ -2633,11 +3519,16 @@ window.ZW = window.ZW || {};
       var c = state.centers[ui.selectedCenter];
       if (isFinite(v) && v >= 2) c.petals = Math.min(64, v);
       else delete c.petals;              // blank: follow the project n
-      touchCustom();
-      rebuild();
-      refreshCentersList();
+      if (liveOrbitHas('starburst', c)) {
+        syncLiveOrbit();
+        updateSelInstUI();
+      } else {
+        touchCustom();
+        rebuild();
+        refreshCentersList();
+      }
       saveSoon();
-      updateHint(centerTag(ui.selectedCenter) + ' now has ' + (c.petals || state.n) +
+      updateHint(centerTag(state.centers.indexOf(c)) + ' now has ' + (c.petals || state.n) +
         ' petals' + (c.petals ? '' : ' (follows n=' + state.n + ')'));
     } else {
       ui.extraPetals = (isFinite(v) && v >= 2) ? Math.min(64, v) : 0;
@@ -2647,12 +3538,14 @@ window.ZW = window.ZW || {};
     }
     if (ui.ghostExtra && ui.ghostExtra.type === 'starburst') {
       ui.ghostExtra.petals = pendingPetals();
+      ui.ghostExtraCopies = symmetryExtraCopies(ui.ghostExtra);
     }
     updatePetalsUI();
     requestDraw();
   });
   $('reflect').addEventListener('click', reflectArmedOrSelected);
   $('clear-compose').addEventListener('click', function () {
+    clearLiveOrbit();
     state.instances = [];
     state.extras = [];
     state.rivers = [];
@@ -2668,7 +3561,10 @@ window.ZW = window.ZW || {};
   });
 
   el.deleteInstance.addEventListener('click', deleteSelected);
+  if (el.mergeTiles) el.mergeTiles.addEventListener('click', function () { createTileFromBoolean('union'); });
+  if (el.subtractTiles) el.subtractTiles.addEventListener('click', function () { createTileFromBoolean('subtract'); });
 
+  if (el.addStarburst) el.addStarburst.addEventListener('click', function () { armExtra('starburst'); });
   el.addLine.addEventListener('click', function () { armExtra('line'); });
   el.addSymmetry.addEventListener('click', armSymmetry);
   el.drawTile.addEventListener('click', toggleDrawing);
@@ -2712,6 +3608,7 @@ window.ZW = window.ZW || {};
       del.title = 'Remove centre';
       del.setAttribute('aria-label', 'Remove centre ' + tag.textContent);
       del.addEventListener('click', function () {
+        clearLiveOrbit();
         state.centers.splice(i, 1);
         if (ui.selectedCenter === i) ui.selectedCenter = null;
         else if (ui.selectedCenter > i) ui.selectedCenter--;
@@ -2719,6 +3616,7 @@ window.ZW = window.ZW || {};
         rebuild();
         refreshCentersList();
         updateSelInstUI();
+        updateHint();
         saveSoon();
       });
       li.appendChild(tag); li.appendChild(coords);
@@ -2726,6 +3624,8 @@ window.ZW = window.ZW || {};
       // click the row (outside its input/buttons) to select the centre
       li.addEventListener('click', function (ev) {
         if (ev.target.closest && ev.target.closest('input,button')) return;
+        if (liveOrbitHas('starburst', c)) ui.liveOrbit.primary = c;
+        else clearLiveOrbit();
         ui.selectedCenter = i;
         ui.selectedInstances = new Set();
         ui.selectedExtra = null;
@@ -2733,6 +3633,7 @@ window.ZW = window.ZW || {};
         ui.selectedRiver = null;
         refreshCentersList();
         updateSelInstUI();
+        updateHint();
         requestDraw();
       });
       el.centersList.appendChild(li);
@@ -2798,11 +3699,14 @@ window.ZW = window.ZW || {};
       ui.needsDraw = false;
       R.draw(canvas, state, {
         hoverFace: ui.hoverFace,
+        hoverFaces: ui.hoverFaces,
         hoverCenter: ui.hoverCenter,
         dragCenter: ui.dragCenter,
+        selectedCenter: ui.selectedCenter,
         selectedInstances: ui.selectedInstances,
         selectedExtra: ui.selectedExtra,
         ghostExtra: ui.ghostExtra,
+        ghostExtraCopies: ui.ghostExtraCopies,
         drawing: ui.drawing,
         marquee: ui.marquee,
         river: ui.river,
@@ -2813,7 +3717,9 @@ window.ZW = window.ZW || {};
         ghost: ui.ghost,
         ghostCopies: ui.ghostCopies,
         symSelected: ui.symSelected,
+        liveOrbit: ui.liveOrbit,
         addCenterGhost: ui.addCenterGhost,
+        addCenterGhostCopies: ui.addCenterGhostCopies,
         pick: state.mode === 'pick' ? getPickArrangement() : null
       });
     });
@@ -2891,6 +3797,7 @@ window.ZW = window.ZW || {};
     if (d.opts) state.opts = Object.assign(state.opts, d.opts);
     bumpCounters();
     // transient UI back to neutral
+    clearLiveOrbit();
     state.selection.clear();
     ui.selectedInstances = new Set();
     ui.selectedExtra = null;
@@ -2898,13 +3805,21 @@ window.ZW = window.ZW || {};
     ui.armedTileId = null;
     ui.armedExtra = null;
     ui.ghost = null;
+    ui.ghostCopies = null;
     ui.ghostExtra = null;
+    ui.ghostExtraCopies = null;
+    ui.addCenterArmed = false;
+    ui.addCenterGhost = null;
+    ui.addCenterGhostCopies = null;
     ui.drawing = null;
     ui.river = null;
     ui.riverArmed = false;
     ui.selectedRiver = null;
+    el.addCenter.setAttribute('aria-pressed', 'false');
+    setExtraButtonsPressed();
     el.drawRiver.setAttribute('aria-pressed', 'false');
     ui.hoverFace = null;
+    ui.hoverFaces = null;
     syncControls();
     rebuild();
     refreshCentersList();
@@ -3125,10 +4040,126 @@ window.ZW = window.ZW || {};
 
   el.exportSvg.addEventListener('click', exportSVG);
 
+  /* ---------------- undo / redo ------------------------------ */
+
+  var MAX_HISTORY = 80;
+  var undoStack = [];
+  var redoStack = [];
+  var headSnap = null;
+  var applyingHistory = false;
+
+  function snapshotJSON() {
+    return JSON.stringify({
+      n: state.n,
+      spacing: state.spacing,
+      centers: state.centers,
+      preset: state.preset,
+      tiles: state.tiles,
+      instances: state.instances,
+      extras: state.extras,
+      rivers: state.rivers,
+      symmetry: state.symmetry
+    });
+  }
+
+  function resetHistory() {
+    undoStack = [];
+    redoStack = [];
+    headSnap = snapshotJSON();
+  }
+
+  function commitHistory() {
+    if (applyingHistory) return;
+    var snap = snapshotJSON();
+    if (headSnap === null) { headSnap = snap; return; }
+    if (snap === headSnap) return;
+    undoStack.push(headSnap);
+    if (undoStack.length > MAX_HISTORY) undoStack.shift();
+    headSnap = snap;
+    redoStack = [];
+  }
+
+  function restoreSnapshot(snap) {
+    var d;
+    try { d = JSON.parse(snap); } catch (e) { return; }
+    applyingHistory = true;
+    try {
+      clearLiveOrbit();
+      state.n = Math.min(16, Math.max(2, d.n || 4));
+      state.spacing = (typeof d.spacing === 'number' && isFinite(d.spacing))
+        ? d.spacing : geo.defaultSpacing(state.n);
+      state.centers = Array.isArray(d.centers) ? d.centers : [];
+      state.preset = d.preset || null;
+      state.tiles = Array.isArray(d.tiles) ? d.tiles : [];
+      state.instances = Array.isArray(d.instances) ? d.instances : [];
+      state.extras = Array.isArray(d.extras) ? d.extras : [];
+      state.rivers = Array.isArray(d.rivers) ? d.rivers : [];
+      state.symmetry = d.symmetry || null;
+      bumpCounters();
+      // Keep pan/zoom camera intact; clear transient selections and drags
+      state.selection.clear();
+      ui.selectedInstances = new Set();
+      ui.selectedExtra = null;
+      ui.selectedCenter = null;
+      ui.selectedRiver = null;
+      ui.symSelected = false;
+      ui.hoverFace = null;
+      ui.hoverFaces = null;
+      ui.hoverCenter = null;
+      ui.hoverCrossing = null;
+      ui.dragCenter = null;
+      ui.dragInstance = null;
+      ui.dragExtra = null;
+      ui.dragSym = null;
+      ui.centerSnap = null;
+      ui.centerSnapTargets = null;
+      if (ui.armedTileId && !R.tileById(state, ui.armedTileId)) {
+        ui.armedTileId = null;
+        ui.ghost = null;
+        ui.ghostCopies = null;
+      }
+      if (ui.ghost) ui.ghostCopies = symmetryCopies(ui.ghost);
+      if (ui.ghostExtra) ui.ghostExtraCopies = symmetryExtraCopies(ui.ghostExtra);
+      if (ui.addCenterGhost) {
+        ui.addCenterGhostCopies = symmetryCenterCopies({
+          x: ui.addCenterGhost.x, y: ui.addCenterGhost.y, rot: 0, petals: pendingPetals()
+        });
+      }
+      syncControls();
+      rebuild();
+      refreshCentersList();
+      refreshPresets();
+      refreshTileList();
+      updateSelInstUI();
+      requestDraw();
+    } finally {
+      applyingHistory = false;
+    }
+    headSnap = snap;
+    saveSoon(true);
+  }
+
+  function undo() {
+    if (!undoStack.length) { updateHint('Nothing to undo'); return; }
+    redoStack.push(headSnap);
+    var prev = undoStack.pop();
+    restoreSnapshot(prev);
+    updateHint('Undo' + (undoStack.length ? ' (' + undoStack.length + ' left)' : ''));
+  }
+
+  function redo() {
+    if (!redoStack.length) { updateHint('Nothing to redo'); return; }
+    undoStack.push(headSnap);
+    var next = redoStack.pop();
+    restoreSnapshot(next);
+    updateHint('Redo' + (redoStack.length ? ' (' + redoStack.length + ' left)' : ''));
+  }
+
   /* ---------------- persistence (this browser only) ---------- */
 
   var saveTimer = null;
-  function saveSoon() {
+  function saveSoon(skipHistory) {
+    if (!skipHistory && ui.dragCenter == null) commitHistory();
     clearTimeout(saveTimer);
     saveTimer = setTimeout(save, 350);
   }
@@ -3143,6 +4174,7 @@ window.ZW = window.ZW || {};
         instances: state.instances,
         extras: state.extras,
         rivers: state.rivers,
+        symmetry: state.symmetry,
         opts: state.opts
       }));
     } catch (e) { /* storage full or blocked — the app still works */ }
@@ -3161,6 +4193,12 @@ window.ZW = window.ZW || {};
       state.instances = Array.isArray(d.instances) ? d.instances : [];
       state.extras = Array.isArray(d.extras) ? d.extras : [];
       state.rivers = Array.isArray(d.rivers) ? d.rivers : [];
+      state.symmetry = (d.symmetry && isFinite(d.symmetry.x) && isFinite(d.symmetry.y) &&
+        (d.symmetry.kind === 'C' || d.symmetry.kind === 'D') &&
+        isFinite(d.symmetry.b) && d.symmetry.b >= 1)
+        ? { x: d.symmetry.x, y: d.symmetry.y, kind: d.symmetry.kind,
+            b: Math.round(d.symmetry.b), rot: d.symmetry.rot || 0 }
+        : null;
       if (d.opts) state.opts = Object.assign(state.opts, d.opts);
       convertLegacyExtras();
       invalidatePick();
@@ -3187,7 +4225,7 @@ window.ZW = window.ZW || {};
 
   function boot() {
     var restored = load();
-    if (!restored) applyPreset('rhombus-1');   // the ζ rhombus is the default arrangement
+    if (!restored) applyPreset('rhombus-1', true); // the ζ rhombus is the default arrangement
     syncControls();
     rebuild();
     refreshCentersList();
@@ -3195,6 +4233,7 @@ window.ZW = window.ZW || {};
     refreshTileList();
     updateSelInstUI();
     fitView();
+    resetHistory();
     updateHint();
   }
 

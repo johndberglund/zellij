@@ -347,7 +347,7 @@ window.ZW = window.ZW || {};
     // Disjoint pieces of the selection are all outer boundaries.
     function area(l) { return ZW.geo.polygonArea(l); }
     var depth = loops.map(function (loop, i) {
-      var c = ZW.geo.polygonCentroid(loop);
+      var c = ZW.geo.interiorPoint(loop) || ZW.geo.polygonCentroid(loop);
       var d = 0;
       loops.forEach(function (other, j) {
         if (i === j) return;
@@ -378,6 +378,7 @@ window.ZW = window.ZW || {};
     var pivot = ZW.geo.polygonCentroid(outers[outerIdx]);
     var worldLoops = loops;              // outers.concat(holes), world coords
     loops = outers.concat(holes);
+    var worldLoops = loops;              // outers.concat(holes), world coords
     var local = loops.map(function (loop) {
       return loop.map(function (p) { return { x: p.x - pivot.x, y: p.y - pivot.y }; });
     });

@@ -54,6 +54,7 @@ window.ZW = window.ZW || {};
     if (state.opts.construction || state.mode === 'pick') {
       drawLines(ctx, state, view, w, h);
     }
+    if (state.mode === 'pick') drawInstanceOutlines(ctx, state, view, w, h);
     if (state.mode === 'pick' && ui.pick) drawFaces(ctx, ui.pick.faces, state.selection, ui, view, w, h);
     drawExtras(ctx, state, ui, view, w, h);
     drawSymmetry(ctx, state, ui, view, w, h);
@@ -118,9 +119,13 @@ window.ZW = window.ZW || {};
   }
 
   function drawFaces(ctx, faces, selection, ui, view, w, h) {
-    // hover fill
-    if (ui.hoverFace != null && faces[ui.hoverFace]) {
-      fillPoly(ctx, faces[ui.hoverFace].pts, view, w, h, 'rgba(255,103,13,0.16)');
+    // hover fill (includes symmetric copies when symmetry is active)
+    var hovers = (ui.hoverFaces && ui.hoverFaces.length)
+      ? ui.hoverFaces
+      : (ui.hoverFace != null ? [ui.hoverFace] : []);
+    for (var hi = 0; hi < hovers.length; hi++) {
+      var hf = faces[hovers[hi]];
+      if (hf) fillPoly(ctx, hf.pts, view, w, h, 'rgba(255,103,13,0.16)');
     }
     // selected fills + outlines
     selection.forEach(function (fi) {
@@ -138,7 +143,9 @@ window.ZW = window.ZW || {};
       var c = state.centers[i];
       var s = worldToScreen(view, w, h, c);
       var sel = ui.selectedCenter === i;
-      var hot = sel || ui.hoverCenter === i || ui.dragCenter === i;
+      var partner = !sel && ui.liveOrbit && ui.liveOrbit.kind === 'starburst' &&
+        ui.liveOrbit.members.indexOf(c) !== -1;
+      var hot = sel || partner || ui.hoverCenter === i || ui.dragCenter === i;
       if (sel) {
         // selection halo, same white-then-accent idiom as the tiles
         ctx.beginPath();
@@ -151,6 +158,15 @@ window.ZW = window.ZW || {};
         ctx.strokeStyle = ACCENT;
         ctx.lineWidth = 2;
         ctx.stroke();
+      } else if (partner) {
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, 9, 0, Math.PI * 2);
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.restore();
       }
       ctx.beginPath();
       ctx.arc(s.x, s.y, hot ? 5 : 3.5, 0, Math.PI * 2);
@@ -183,17 +199,25 @@ window.ZW = window.ZW || {};
       ctx.stroke();
     }
     // armed add-centre tool: preview dot at the snapped drop position
+    // (and every symmetric copy when a symmetry centre is active)
     if (ui.addCenterGhost) {
-      var sg = worldToScreen(view, w, h, ui.addCenterGhost);
-      ctx.beginPath();
-      ctx.arc(sg.x, sg.y, 5, 0, Math.PI * 2);
-      ctx.strokeStyle = ACCENT;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(sg.x, sg.y, 1.75, 0, Math.PI * 2);
-      ctx.fillStyle = ACCENT;
-      ctx.fill();
+      var cCopies = (ui.addCenterGhostCopies && ui.addCenterGhostCopies.length)
+        ? ui.addCenterGhostCopies : [ui.addCenterGhost];
+      cCopies.forEach(function (cp, ci) {
+        var sg = worldToScreen(view, w, h, cp);
+        ctx.save();
+        if (ci > 0) ctx.globalAlpha = 0.7;
+        ctx.beginPath();
+        ctx.arc(sg.x, sg.y, 5, 0, Math.PI * 2);
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(sg.x, sg.y, 1.75, 0, Math.PI * 2);
+        ctx.fillStyle = ACCENT;
+        ctx.fill();
+        ctx.restore();
+      });
     }
   }
 
@@ -206,10 +230,12 @@ window.ZW = window.ZW || {};
         return ZW.tiles.transformLoop(loop, inst, state.n);
       });
       var selected = ui.selectedInstances && ui.selectedInstances.has(inst.id);
+      var partner = !selected && ui.liveOrbit && ui.liveOrbit.kind === 'tile' &&
+        ui.liveOrbit.members.indexOf(inst.id) !== -1;
       ctx.beginPath();
       loops.forEach(function (loop) { tracePoly(ctx, loop, view, w, h); });
       ctx.fillStyle = tile.color;
-      ctx.globalAlpha = selected ? 1 : 0.92;
+      ctx.globalAlpha = (selected || partner) ? 1 : 0.92;
       ctx.fill('evenodd');
       ctx.globalAlpha = 1;
       if (selected) {
@@ -220,12 +246,41 @@ window.ZW = window.ZW || {};
         ctx.strokeStyle = ACCENT;
         ctx.lineWidth = 2.25;
         ctx.stroke();
+      } else if (partner) {
+        ctx.strokeStyle = INK;
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = ACCENT;
+        ctx.lineWidth = 1.75;
+        ctx.stroke();
+        ctx.restore();
       } else {
         ctx.strokeStyle = INK;
         ctx.lineWidth = 1.25;
         ctx.stroke();
       }
     }
+  }
+
+  function drawInstanceOutlines(ctx, state, view, w, h) {
+    if (!state.instances || !state.instances.length) return;
+    ctx.save();
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 1.25;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    for (var i = 0; i < state.instances.length; i++) {
+      var inst = state.instances[i];
+      var tile = tileById(state, inst.tileId);
+      if (!tile) continue;
+      for (var li = 0; li < tile.loops.length; li++) {
+        tracePoly(ctx, ZW.tiles.transformLoop(tile.loops[li], inst, state.n), view, w, h);
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
   }
 
   /* ---------- compose extras (starburst / line) ------------- */
@@ -247,10 +302,10 @@ window.ZW = window.ZW || {};
             worldToScreen(view, w, h, { x: ox + t1 * dx, y: oy + t1 * dy })];
   }
 
-  function drawExtra(ctx, state, ex, view, w, h, selected, ghost) {
+  function drawExtra(ctx, state, ex, view, w, h, selected, ghost, partner) {
     ctx.save();
     if (ghost) ctx.globalAlpha = 0.55;
-    ctx.strokeStyle = selected ? ACCENT : 'rgba(23,23,23,0.45)';
+    ctx.strokeStyle = (selected || partner) ? ACCENT : 'rgba(23,23,23,0.45)';
     ctx.lineWidth = selected ? 1.5 : 1;
     var s = worldToScreen(view, w, h, ex);
     if (ex.type === 'starburst') {
@@ -268,19 +323,21 @@ window.ZW = window.ZW || {};
     } else {
       // a committed line extra is part of the arrangement (its edges are
       // drawn with the skeleton) — draw only its anchor handle here; the
-      // ghost of an armed line still needs the stroke
-      if (ghost || !state.clipRect) {
+      // ghost of an armed line (or selected/live-orbit line) also highlights the line
+      if (ghost || selected || partner || !state.clipRect) {
         var ang = ex.rot * Math.PI / state.n;      // line direction, ζ steps
         var seg = clipLine(view, w, h, -Math.sin(ang), Math.cos(ang),
           ex.x * -Math.sin(ang) + ex.y * Math.cos(ang));
         if (seg) {
+          if (partner && !selected) ctx.setLineDash([6, 4]);
           ctx.beginPath();
           ctx.moveTo(seg[0].x, seg[0].y);
           ctx.lineTo(seg[1].x, seg[1].y);
           ctx.stroke();
+          ctx.setLineDash([]);
         }
       }
-      ctx.fillStyle = selected ? ACCENT : 'rgba(23,23,23,0.55)';
+      ctx.fillStyle = (selected || partner) ? ACCENT : 'rgba(23,23,23,0.55)';
       ctx.fillRect(s.x - 3.5, s.y - 3.5, 7, 7);
     }
     ctx.restore();
@@ -289,19 +346,31 @@ window.ZW = window.ZW || {};
   function drawExtras(ctx, state, ui, view, w, h) {
     if (!state.extras) return;
     state.extras.forEach(function (ex) {
-      drawExtra(ctx, state, ex, view, w, h, ui.selectedExtra === ex.id, false);
+      var sel = ui.selectedExtra === ex.id;
+      var partner = !sel && ui.liveOrbit && ui.liveOrbit.kind === 'line' &&
+        ui.liveOrbit.members.indexOf(ex.id) !== -1;
+      drawExtra(ctx, state, ex, view, w, h, sel, false, partner);
     });
-    if (ui.ghostExtra) drawExtra(ctx, state, ui.ghostExtra, view, w, h, false, true);
+    if (ui.ghostExtra) {
+      var exCopies = (ui.ghostExtraCopies && ui.ghostExtraCopies.length)
+        ? ui.ghostExtraCopies : [ui.ghostExtra];
+      exCopies.forEach(function (g) {
+        drawExtra(ctx, state, g, view, w, h, false, true, false);
+      });
+    }
   }
 
   /* ---------- symmetry centre (C_b / D_b) -------------------- */
 
   function drawSymmetry(ctx, state, ui, view, w, h) {
     var s = state.symmetry;
-    if (!s || state.mode !== 'design') return;
-    var selected = !!ui.symSelected;
+    if (!s) return;
+    var inPick = state.mode === 'pick';
+    var selected = !inPick && !!ui.symSelected;
     var col = selected ? ACCENT : 'rgba(15,111,106,0.9)';
     var ctr = worldToScreen(view, w, h, s);
+    ctx.save();
+    if (inPick) ctx.globalAlpha = 0.7;
     // reflection lines for the dihedral kind
     if (s.kind === 'D') {
       ctx.save();
@@ -332,6 +401,7 @@ window.ZW = window.ZW || {};
     ctx.textBaseline = 'bottom';
     ctx.fillStyle = col;
     ctx.fillText(s.kind + '_' + s.b, ctr.x + 9, ctr.y - 7);
+    ctx.restore();
   }
 
   /* ---------- rivers ---------------------------------------- */
