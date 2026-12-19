@@ -644,16 +644,16 @@ window.ZW = window.ZW || {};
             : ui.drawing
               ? 'Click tile vertices or line crossings — click the first point again or press Enter to finish · Esc cancels'
               : ui.symArmed
-                ? 'Click to place the symmetry centre — tiles, lines and starbursts then repeat by C_b rotations (F on the selected centre adds reflections, R aligns, b in the petals box) · Esc or re-click the button to finish'
+                ? 'Click to place the symmetry centre — tiles, lines and starbursts then repeat by C_b rotations (F on the selected centre adds reflections, R aligns, b in the directions box) · Esc or re-click the button to finish'
                 : ui.armedExtra === 'starburst'
-                  ? 'Click to drop a starburst — full preview snaps to every intersection · R rotates ' + rotStepLabel() + ' · F flips · b in the petals box · Esc or re-click the button to finish'
+                  ? 'Click to drop a starburst — full preview snaps to every intersection · R rotates ' + rotStepLabel() + ' · F flips · b in the directions box · Esc or re-click the button to finish'
                   : ui.armedExtra === 'line'
                     ? 'Click to drop a line — it cuts the arrangement like a starburst line · R rotates it first (ghost shows the angle), select a placed line and press R to rotate, F to flip · Esc or re-click the button to finish'
                     : ui.armedTileId
                       ? 'Click to stamp · hover an edge to mate it · R rotates ' + rotStepLabel() + ' · F reflect · Esc or re-click the tile to finish'
                       : ui.liveOrbit
                         ? 'Symmetric copies are live (' + symLabel() + ') — drag to position · R rotates ' + rotStepLabel() + ' · F flips · Del removes all · Esc or clicking elsewhere locks them in'
-                        : 'Pick a library tile to stamp it · drag centres, crossings, tiles and lines to move them (they snap to every intersection) · click a centre to select it — R/F twist it, petals box sets b, Del removes it · drag empty space for a group · Space/middle-drag pans · scroll zooms';
+                        : 'Pick a library tile to stamp it · drag centres, crossings, tiles and lines to move them (they snap to every intersection) · click a centre to select it — R/F twist it, directions box sets b, Del removes it · drag empty space for a group · Space/middle-drag pans · scroll zooms';
     }
     el.hint.textContent = extra || base;
     if (extra) {
@@ -1141,11 +1141,12 @@ window.ZW = window.ZW || {};
           ? String(selC.petals || state.n)
           : (ui.extraPetals ? String(ui.extraPetals) : '');
     }
+    var curB = selC ? (selC.petals || state.n) : pendingPetals();
     el.petalsEcho.textContent = selSym
       ? 'symmetry: b=' + state.symmetry.b
       : selC
-        ? centerTag(ui.selectedCenter) + ': b=' + (selC.petals || state.n)
-        : 'new centres: b=' + pendingPetals();
+        ? centerTag(ui.selectedCenter) + ': ' + curB + ' dir (' + (2 * curB) + ' petals)'
+        : 'new: ' + curB + ' dir (' + (2 * curB) + ' petals)';
   }
 
   function rotateArmedOrSelected(dir) {
@@ -1346,7 +1347,7 @@ window.ZW = window.ZW || {};
     saveSoon();
     updateHint('Symmetry ' + symLabel() + ' at (' + fmt(p.x) + ', ' + fmt(p.y) +
       ') — tiles, lines & starbursts repeat by ' + (state.symmetry.kind === 'D' ? 'rotations + reflections' : 'rotations') +
-      ' · R aligns · F toggles C/D · b in the petals box · Del removes');
+      ' · R aligns · F toggles C/D · b in the directions box · Del removes');
   }
 
   // Hit-test the symmetry marker (design mode).
@@ -1822,7 +1823,7 @@ window.ZW = window.ZW || {};
       el.deleteInstance.textContent = 'Delete ' + nOrb + ' symmetric ' + kindLbl.toLowerCase();
     } else if (ui.symSelected && state.symmetry) {
       el.selInst.textContent = 'SYMMETRY ' + symLabel() +
-        ' SELECTED · DRAG TO MOVE · R ALIGN · F C/D · B IN PETALS BOX · DEL REMOVES';
+        ' SELECTED · DRAG TO MOVE · R ALIGN · F C/D · B IN DIRECTIONS BOX · DEL REMOVES';
       el.deleteInstance.disabled = false;
       el.deleteInstance.textContent = 'Delete symmetry centre';
     } else if (ui.selectedRiver) {
@@ -1840,7 +1841,7 @@ window.ZW = window.ZW || {};
     } else if (ui.selectedCenter != null && state.centers[ui.selectedCenter]) {
       el.selInst.textContent = centerTag(ui.selectedCenter) +
         ' SELECTED · DRAG TO MOVE · R ROTATE ' + rotStepLabel() + ' · F FLIP' +
-        ' · B IN PETALS BOX · DEL REMOVES';
+        ' · B IN DIRECTIONS BOX · DEL REMOVES';
       el.deleteInstance.disabled = false;
       el.deleteInstance.textContent = 'Delete selected centre';
     } else if (k === 1) {
@@ -3528,13 +3529,14 @@ window.ZW = window.ZW || {};
         refreshCentersList();
       }
       saveSoon();
-      updateHint(centerTag(state.centers.indexOf(c)) + ' now has ' + (c.petals || state.n) +
-        ' petals' + (c.petals ? '' : ' (follows n=' + state.n + ')'));
+      var curDirs = c.petals || state.n;
+      updateHint(centerTag(state.centers.indexOf(c)) + ' now has ' + curDirs +
+        ' directions (' + (2 * curDirs) + ' petals)' + (c.petals ? '' : ' — follows n=' + state.n));
     } else {
       ui.extraPetals = (isFinite(v) && v >= 2) ? Math.min(64, v) : 0;
       updateHint(ui.extraPetals
-        ? 'New starburst centres will have ' + ui.extraPetals + ' petals'
-        : 'New starburst centres follow the project n=' + state.n);
+        ? 'New starburst centres will have ' + ui.extraPetals + ' directions (' + (2 * ui.extraPetals) + ' petals)'
+        : 'New starburst centres follow the project n=' + state.n + ' (' + (2 * state.n) + ' petals)');
     }
     if (ui.ghostExtra && ui.ghostExtra.type === 'starburst') {
       ui.ghostExtra.petals = pendingPetals();
