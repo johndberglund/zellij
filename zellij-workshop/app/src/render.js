@@ -57,10 +57,10 @@ window.ZW = window.ZW || {};
     if (state.mode === 'pick') drawInstanceOutlines(ctx, state, view, w, h);
     if (state.mode === 'pick' && ui.pick) drawFaces(ctx, ui.pick.faces, state.selection, ui, view, w, h);
     drawExtras(ctx, state, ui, view, w, h);
-    drawSymmetry(ctx, state, ui, view, w, h);
     if (state.mode === 'design') drawInstances(ctx, state, ui, view, w, h);
     drawRivers(ctx, state, ui, view, w, h);
     if (state.mode === 'design') drawCenters(ctx, state, ui, view, w, h);
+    drawSymmetry(ctx, state, ui, view, w, h);
     drawRiverPreview(ctx, state, ui, view, w, h);
     if (state.mode === 'design') drawSpacingPick(ctx, ui, view, w, h);
     if (ui.ghost) drawGhost(ctx, state, ui, view, w, h);
@@ -391,8 +391,8 @@ window.ZW = window.ZW || {};
     // dotted teal sector rays when rotational-only (C_b)
     ctx.save();
     if (s.kind === 'D') {
-      ctx.strokeStyle = selected ? 'rgba(255,103,13,0.6)' : 'rgba(15,111,106,0.5)';
-      ctx.lineWidth = 1.25;
+      ctx.strokeStyle = selected ? 'rgba(15,111,106,0.75)' : 'rgba(15,111,106,0.55)';
+      ctx.lineWidth = selected ? 1.5 : 1.25;
       ctx.setLineDash([]);
       ctx.beginPath();
       for (var k = 0; k < s.b; k++) {
@@ -403,8 +403,8 @@ window.ZW = window.ZW || {};
       }
       ctx.stroke();
     } else {
-      ctx.strokeStyle = selected ? 'rgba(255,103,13,0.65)' : 'rgba(15,111,106,0.55)';
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = selected ? 'rgba(15,111,106,0.8)' : 'rgba(15,111,106,0.6)';
+      ctx.lineWidth = selected ? 1.75 : 1.5;
       ctx.lineCap = 'round';
       ctx.setLineDash([1.5, 5.5]);
       ctx.beginPath();
