@@ -362,6 +362,22 @@ window.ZW = window.ZW || {};
 
   /* ---------- symmetry centre (C_b / D_b) -------------------- */
 
+  // Clip the ray starting at (ox, oy) in unit direction (dx, dy) to the canvas.
+  function clipRay(view, w, h, ox, oy, dx, dy) {
+    var tl = screenToWorld(view, w, h, 0, 0);
+    var br = screenToWorld(view, w, h, w, h);
+    var minX = Math.min(tl.x, br.x), maxX = Math.max(tl.x, br.x);
+    var minY = Math.min(tl.y, br.y), maxY = Math.max(tl.y, br.y);
+    var t0 = 0, t1 = Infinity, ta, tb;
+    if (Math.abs(dx) < 1e-12) { if (ox < minX || ox > maxX) return null; }
+    else { ta = (minX - ox) / dx; tb = (maxX - ox) / dx; t0 = Math.max(t0, Math.min(ta, tb)); t1 = Math.min(t1, Math.max(ta, tb)); }
+    if (Math.abs(dy) < 1e-12) { if (oy < minY || oy > maxY) return null; }
+    else { ta = (minY - oy) / dy; tb = (maxY - oy) / dy; t0 = Math.max(t0, Math.min(ta, tb)); t1 = Math.min(t1, Math.max(ta, tb)); }
+    if (t0 >= t1) return null;
+    return [worldToScreen(view, w, h, { x: ox + t0 * dx, y: oy + t0 * dy }),
+            worldToScreen(view, w, h, { x: ox + t1 * dx, y: oy + t1 * dy })];
+  }
+
   function drawSymmetry(ctx, state, ui, view, w, h) {
     var s = state.symmetry;
     if (!s) return;
@@ -371,12 +387,13 @@ window.ZW = window.ZW || {};
     var ctr = worldToScreen(view, w, h, s);
     ctx.save();
     if (inPick) ctx.globalAlpha = 0.7;
-    // reflection lines for the dihedral kind
+    // solid teal mirror lines when reflections are active (D_b);
+    // dotted teal sector rays when rotational-only (C_b)
+    ctx.save();
     if (s.kind === 'D') {
-      ctx.save();
-      ctx.strokeStyle = selected ? 'rgba(255,103,13,0.5)' : 'rgba(15,111,106,0.35)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([7, 5]);
+      ctx.strokeStyle = selected ? 'rgba(255,103,13,0.6)' : 'rgba(15,111,106,0.5)';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([]);
       ctx.beginPath();
       for (var k = 0; k < s.b; k++) {
         var ang = ((s.rot || 0) + k * state.n / s.b) * Math.PI / state.n;
@@ -385,9 +402,21 @@ window.ZW = window.ZW || {};
         if (seg) { ctx.moveTo(seg[0].x, seg[0].y); ctx.lineTo(seg[1].x, seg[1].y); }
       }
       ctx.stroke();
+    } else {
+      ctx.strokeStyle = selected ? 'rgba(255,103,13,0.65)' : 'rgba(15,111,106,0.55)';
+      ctx.lineWidth = 1.5;
+      ctx.lineCap = 'round';
+      ctx.setLineDash([1.5, 5.5]);
+      ctx.beginPath();
+      for (var k2 = 0; k2 < s.b; k2++) {
+        var ang2 = ((s.rot || 0) + k2 * 2 * state.n / s.b) * Math.PI / state.n;
+        var ray = clipRay(view, w, h, s.x, s.y, Math.cos(ang2), Math.sin(ang2));
+        if (ray) { ctx.moveTo(ray[0].x, ray[0].y); ctx.lineTo(ray[1].x, ray[1].y); }
+      }
+      ctx.stroke();
       ctx.setLineDash([]);
-      ctx.restore();
     }
+    ctx.restore();
     ctx.beginPath();
     ctx.arc(ctr.x, ctr.y, selected ? 7 : 5.5, 0, Math.PI * 2);
     ctx.strokeStyle = col;
